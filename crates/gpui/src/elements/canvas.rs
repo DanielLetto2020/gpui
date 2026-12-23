@@ -14,7 +14,7 @@ pub fn canvas<T>(
 ) -> Canvas<T> {
     Canvas {
         callbacks: element_box!((Some(prepaint), Some(paint)), dyn CanvasCallbacks<T>),
-        style: StyleRefinement::default(),
+        style: None,
     }
 }
 
@@ -22,7 +22,7 @@ pub fn canvas<T>(
 /// custom element
 pub struct Canvas<T> {
     callbacks: ElementBox<dyn CanvasCallbacks<T>>,
-    style: StyleRefinement,
+    style: Option<ElementBox<StyleRefinement>>,
 }
 
 trait CanvasCallbacks<T> {
@@ -64,7 +64,9 @@ impl<T: 'static> Element for Canvas<T> {
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
-        style.refine(&self.style);
+        if let Some(refinement) = &self.style {
+            style.refine(refinement);
+        }
         let layout_id = window.request_layout(style.clone(), [], cx);
         (layout_id, style)
     }
@@ -124,7 +126,8 @@ impl<T: 'static> Element for Canvas<T> {
 
 impl<T> Styled for Canvas<T> {
     fn style(&mut self) -> &mut crate::StyleRefinement {
-        &mut self.style
+        self.style
+            .get_or_insert_with(|| ElementBox::new_with(StyleRefinement::default))
     }
 }
 
@@ -309,6 +312,30 @@ mod tests {
                 .last()
                 .expect("the canvas should paint its quad");
             assert_eq!(quad.background.solid.a, 0.5);
+        });
+    }
+
+    #[gpui::test]
+    fn canvas_allocates_style_lazily(cx: &mut TestAppContext) {
+        let canvas_size = std::mem::size_of::<Canvas<()>>();
+        assert!(
+            canvas_size <= 48,
+            "Canvas<()> grew to {canvas_size} bytes (expected <= 48 bytes)"
+        );
+
+        let plain = canvas(|_, _, _| {}, |_, _, _, _| {});
+        assert!(plain.style.is_none());
+
+        let styled = plain.bg(black());
+        assert!(matches!(styled.style, Some(ElementBox::Heap(_))));
+
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let element = canvas(|_, _, _| {}, |_, _, _, _| {});
+            assert!(element.style.is_none());
+            let element = element.bg(black());
+            assert!(matches!(element.style, Some(ElementBox::Arena(_))));
+            element
         });
     }
 }

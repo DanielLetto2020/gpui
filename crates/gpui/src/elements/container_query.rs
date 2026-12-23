@@ -7,7 +7,7 @@ use refineable::Refineable as _;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, Display, Edges, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, StyleRefinement, Styled,
-    Visibility, Window, relative,
+    Visibility, Window, element::ElementBox, relative,
 };
 
 /// Construct a container query element with the given render callback.
@@ -36,22 +36,25 @@ pub fn container_query<E>(
 where
     E: IntoElement,
 {
-    let mut base_style = StyleRefinement::default();
-    base_style.size.width = Some(relative(1.).into());
-    base_style.size.height = Some(relative(1.).into());
-
     ContainerQuery {
         render: Some(Box::new(|size, window, cx| {
             render(size, window, cx).into_any_element()
         })),
-        style: base_style,
+        style: None,
     }
+}
+
+fn default_container_query_style() -> StyleRefinement {
+    let mut style = StyleRefinement::default();
+    style.size.width = Some(relative(1.).into());
+    style.size.height = Some(relative(1.).into());
+    style
 }
 
 /// A container query element, created with [`container_query`].
 pub struct ContainerQuery {
     render: Option<Box<dyn FnOnce(Size<Pixels>, &mut Window, &mut App) -> AnyElement>>,
-    style: StyleRefinement,
+    style: Option<ElementBox<StyleRefinement>>,
 }
 
 impl Element for ContainerQuery {
@@ -74,7 +77,12 @@ impl Element for ContainerQuery {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
-        style.refine(&self.style);
+        if let Some(refinement) = &self.style {
+            style.refine(refinement);
+        } else {
+            style.size.width = relative(1.).into();
+            style.size.height = relative(1.).into();
+        }
         let layout_id = window.request_layout(style.clone(), [], cx);
         (layout_id, style)
     }
@@ -187,7 +195,8 @@ impl Element for ContainerQuery {
 
 impl Styled for ContainerQuery {
     fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
+        self.style
+            .get_or_insert_with(|| ElementBox::new_with(default_container_query_style))
     }
 }
 
@@ -465,5 +474,43 @@ mod tests {
                 "case {case}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn container_query_allocates_style_lazily_and_preserves_default_size(cx: &mut TestAppContext) {
+        let query_size = std::mem::size_of::<ContainerQuery>();
+        assert!(
+            query_size <= 40,
+            "ContainerQuery grew to {query_size} bytes (expected <= 40 bytes)"
+        );
+
+        let window = cx.add_empty_window();
+        let unstyled_size = Rc::new(Cell::new(None));
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(80.)), |_, _| {
+            let unstyled_size = unstyled_size.clone();
+            let query = container_query(move |size, _, _| {
+                unstyled_size.set(Some(size));
+                div()
+            });
+            assert!(query.style.is_none());
+            query
+        });
+        assert_eq!(unstyled_size.get(), Some(size(px(100.), px(80.))));
+
+        let partial_size = Rc::new(Cell::new(None));
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(80.)), |_, _| {
+            let partial_size = partial_size.clone();
+            let query = container_query(move |size, _, _| {
+                partial_size.set(Some(size));
+                div()
+            })
+            .w(px(40.));
+            assert!(matches!(
+                query.style,
+                Some(crate::element::ElementBox::Arena(_))
+            ));
+            query
+        });
+        assert_eq!(partial_size.get(), Some(size(px(40.), px(80.))));
     }
 }

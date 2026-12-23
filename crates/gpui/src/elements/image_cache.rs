@@ -1,7 +1,7 @@
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, ImageCacheProvider,
     InspectorElementId, LayoutId, ParentElement, Pixels, Style, StyleRefinement, Styled,
-    Visibility, Window,
+    Visibility, Window, element::ElementBox,
 };
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 pub fn image_cache(image_cache_provider: impl ImageCacheProvider) -> ImageCacheElement {
     ImageCacheElement {
         image_cache_provider: Box::new(image_cache_provider),
-        style: StyleRefinement::default(),
+        style: None,
         children: SmallVec::default(),
     }
 }
@@ -19,8 +19,18 @@ pub fn image_cache(image_cache_provider: impl ImageCacheProvider) -> ImageCacheE
 /// An image cache element.
 pub struct ImageCacheElement {
     image_cache_provider: Box<dyn ImageCacheProvider>,
-    style: StyleRefinement,
+    style: Option<ElementBox<StyleRefinement>>,
     children: SmallVec<[AnyElement; 2]>,
+}
+
+impl ImageCacheElement {
+    fn resolved_style(&self) -> Style {
+        let mut style = Style::default();
+        if let Some(refinement) = &self.style {
+            style.refine(refinement);
+        }
+        style
+    }
 }
 
 impl ParentElement for ImageCacheElement {
@@ -31,7 +41,8 @@ impl ParentElement for ImageCacheElement {
 
 impl Styled for ImageCacheElement {
     fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
+        self.style
+            .get_or_insert_with(|| ElementBox::new_with(StyleRefinement::default))
     }
 }
 
@@ -56,8 +67,7 @@ impl Element for ImageCacheElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let image_cache = self.image_cache_provider.provide(window, cx);
         window.with_image_cache(Some(image_cache), |window| {
-            let mut style = Style::default();
-            style.refine(&self.style);
+            let style = self.resolved_style();
             window.with_text_style(style.text_style().cloned(), |window| {
                 let child_layout_ids = self
                     .children
@@ -79,8 +89,7 @@ impl Element for ImageCacheElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let mut style = Style::default();
-        style.refine(&self.style);
+        let style = self.resolved_style();
         if style.display == Display::None {
             return;
         }
@@ -113,8 +122,7 @@ impl Element for ImageCacheElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let mut style = Style::default();
-        style.refine(&self.style);
+        let style = self.resolved_style();
         if style.display == Display::None || style.visibility == Visibility::Hidden {
             return;
         }
@@ -304,6 +312,36 @@ mod tests {
         cx.update(|_, cx| {
             assert!(!ImageSource::from(UNIFORM_LIST_IMAGE).is_asset_cached(cx));
             assert!(!ImageSource::from(LIST_IMAGE).is_asset_cached(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn image_cache_allocates_style_lazily(cx: &mut TestAppContext) {
+        let element_size = std::mem::size_of::<ImageCacheElement>();
+        assert!(
+            element_size <= 96,
+            "ImageCacheElement grew to {element_size} bytes (expected <= 96 bytes)"
+        );
+
+        let cache = cx.update(RetainAllImageCache::new);
+        let plain = image_cache(cache.clone());
+        assert!(plain.style.is_none());
+        let styled = plain.w(px(30.));
+        assert!(matches!(
+            styled.style,
+            Some(crate::element::ElementBox::Heap(_))
+        ));
+
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let element = image_cache(cache.clone());
+            assert!(element.style.is_none());
+            let element = element.w(px(30.));
+            assert!(matches!(
+                element.style,
+                Some(crate::element::ElementBox::Arena(_))
+            ));
+            element
         });
     }
 }

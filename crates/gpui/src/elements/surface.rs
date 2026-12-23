@@ -1,6 +1,6 @@
 use crate::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, ObjectFit,
-    Pixels, Style, StyleRefinement, Styled, Window,
+    Pixels, Style, StyleRefinement, Styled, Window, element::ElementBox,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_foundation::CFRetained;
@@ -27,7 +27,7 @@ impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
 pub struct Surface {
     source: SurfaceSource,
     object_fit: ObjectFit,
-    style: StyleRefinement,
+    style: Option<ElementBox<StyleRefinement>>,
 }
 
 /// Create a new surface element.
@@ -36,7 +36,7 @@ pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
         object_fit: ObjectFit::Contain,
-        style: Default::default(),
+        style: None,
     }
 }
 
@@ -45,6 +45,14 @@ impl Surface {
     pub fn object_fit(mut self, object_fit: ObjectFit) -> Self {
         self.object_fit = object_fit;
         self
+    }
+
+    fn resolved_style(&self) -> Style {
+        let mut style = Style::default();
+        if let Some(refinement) = &self.style {
+            style.refine(refinement);
+        }
+        style
     }
 }
 
@@ -67,8 +75,7 @@ impl Element for Surface {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.refine(&self.style);
+        let style = self.resolved_style();
         let layout_id = window.request_layout(style, [], cx);
         (layout_id, ())
     }
@@ -105,8 +112,7 @@ impl Element for Surface {
         match &self.source {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             SurfaceSource::Surface(surface) => {
-                let mut style = Style::default();
-                style.refine(&self.style);
+                let style = self.resolved_style();
                 if style.display == crate::Display::None
                     || style.visibility == crate::Visibility::Hidden
                 {
@@ -130,7 +136,27 @@ impl Element for Surface {
 
 impl Styled for Surface {
     fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
+        self.style
+            .get_or_insert_with(|| ElementBox::new_with(StyleRefinement::default))
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Surface;
+
+    #[test]
+    fn surface_allocates_style_lazily() {
+        let surface_size = std::mem::size_of::<Surface>();
+        let max_size = if cfg!(any(target_os = "macos", target_os = "ios")) {
+            40
+        } else {
+            32
+        };
+        assert!(
+            surface_size <= max_size,
+            "Surface grew to {surface_size} bytes (expected <= {max_size} bytes)"
+        );
     }
 }
 
