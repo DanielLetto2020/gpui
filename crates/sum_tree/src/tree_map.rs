@@ -116,7 +116,10 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
         let end = MapSeekTargetAdaptor(end);
         let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
         let mut new_tree = cursor.slice(&start, Bias::Left);
-        cursor.seek(&end, Bias::Left);
+        if end.cmp(cursor.start(), ()).is_le() {
+            return;
+        }
+        cursor.seek_forward(&end, Bias::Left);
         new_tree.append(cursor.suffix(), ());
         drop(cursor);
         self.0 = new_tree;
@@ -557,5 +560,55 @@ mod tests {
         map.remove_range(&PathBuf::from("b"), &PathDescendants(&PathBuf::from("b")));
 
         assert_eq!(map.get(&PathBuf::from("b")), None);
+    }
+
+    #[test]
+    fn test_remove_range_inverted_and_empty_ranges_preserve_tree() {
+        let mut map = TreeMap::default();
+        let expected_all: Vec<_> = (0..50).map(|i| (i, i * 10)).collect();
+        for &(key, value) in &expected_all {
+            map.insert(key, value);
+        }
+
+        // Inverted and empty ranges must leave the tree untouched without duplicating keys.
+        map.remove_range(&30, &10);
+        map.remove_range(&30, &29);
+        map.remove_range(&30, &30);
+        map.remove_range(&100, &0);
+        map.remove_range(&0, &0);
+        assert_eq!(
+            map.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            expected_all
+        );
+        for &(key, value) in &expected_all {
+            assert_eq!(map.get(&key), Some(&value));
+        }
+
+        // Both bounds strictly between existing keys (so `end > cursor.start()`).
+        let mut sparse = TreeMap::default();
+        sparse.insert(1, "a");
+        sparse.insert(5, "b");
+        sparse.remove_range(&4, &2);
+        assert_eq!(
+            sparse.iter().collect::<Vec<_>>(),
+            vec![(&1, &"a"), (&5, &"b")]
+        );
+
+        let mut empty = TreeMap::<i32, i32>::default();
+        empty.remove_range(&10, &0);
+        empty.remove_range(&0, &10);
+        assert!(empty.is_empty());
+
+        // Forward range removal still works cleanly afterwards.
+        map.remove_range(&10, &40);
+        let expected_after: Vec<_> = (0..10).chain(40..50).map(|i| (i, i * 10)).collect();
+        assert_eq!(
+            map.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            expected_after
+        );
+        for i in 0..50 {
+            let expected = (!(10..40).contains(&i)).then_some(i * 10);
+            assert_eq!(map.get(&i).copied(), expected);
+        }
     }
 }
