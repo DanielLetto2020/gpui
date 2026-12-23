@@ -39,6 +39,135 @@ pub struct DecorationRun {
     pub strikethrough: Option<StrikethroughStyle>,
 }
 
+#[derive(Debug, Clone)]
+struct DecorationExtras {
+    background_color: Option<Hsla>,
+    underline: Option<UnderlineStyle>,
+    strikethrough: Option<StrikethroughStyle>,
+}
+
+/// Compact internal storage for a [`DecorationRun`] inside [`ShapedLine`] and [`WrappedLine`].
+/// Plain runs (color only) avoid storing optional background, underline, and strikethrough
+/// structs inline.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredDecorationRun {
+    pub(crate) len: u32,
+    pub(crate) color: Hsla,
+    extras: Option<Box<DecorationExtras>>,
+}
+
+impl StoredDecorationRun {
+    pub(crate) fn new(
+        len: u32,
+        color: Hsla,
+        background_color: Option<Hsla>,
+        underline: Option<UnderlineStyle>,
+        strikethrough: Option<StrikethroughStyle>,
+    ) -> Self {
+        let extras = if background_color.is_some() || underline.is_some() || strikethrough.is_some()
+        {
+            Some(Box::new(DecorationExtras {
+                background_color,
+                underline,
+                strikethrough,
+            }))
+        } else {
+            None
+        };
+        Self { len, color, extras }
+    }
+
+    pub(crate) fn background_color(&self) -> Option<Hsla> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.background_color)
+    }
+
+    pub(crate) fn underline(&self) -> Option<&UnderlineStyle> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.underline.as_ref())
+    }
+
+    pub(crate) fn strikethrough(&self) -> Option<&StrikethroughStyle> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.strikethrough.as_ref())
+    }
+
+    fn with_len(&self, len: u32) -> Self {
+        Self {
+            len,
+            color: self.color,
+            extras: self.extras.clone(),
+        }
+    }
+}
+
+impl From<DecorationRun> for StoredDecorationRun {
+    fn from(run: DecorationRun) -> Self {
+        Self::new(
+            run.len,
+            run.color,
+            run.background_color,
+            run.underline,
+            run.strikethrough,
+        )
+    }
+}
+
+trait DecorationRunView {
+    fn len(&self) -> u32;
+    fn color(&self) -> Hsla;
+    fn background_color(&self) -> Option<Hsla>;
+    fn underline(&self) -> Option<&UnderlineStyle>;
+    fn strikethrough(&self) -> Option<&StrikethroughStyle>;
+}
+
+impl DecorationRunView for DecorationRun {
+    fn len(&self) -> u32 {
+        self.len
+    }
+
+    fn color(&self) -> Hsla {
+        self.color
+    }
+
+    fn background_color(&self) -> Option<Hsla> {
+        self.background_color
+    }
+
+    fn underline(&self) -> Option<&UnderlineStyle> {
+        self.underline.as_ref()
+    }
+
+    fn strikethrough(&self) -> Option<&StrikethroughStyle> {
+        self.strikethrough.as_ref()
+    }
+}
+
+impl DecorationRunView for StoredDecorationRun {
+    fn len(&self) -> u32 {
+        self.len
+    }
+
+    fn color(&self) -> Hsla {
+        self.color
+    }
+
+    fn background_color(&self) -> Option<Hsla> {
+        StoredDecorationRun::background_color(self)
+    }
+
+    fn underline(&self) -> Option<&UnderlineStyle> {
+        StoredDecorationRun::underline(self)
+    }
+
+    fn strikethrough(&self) -> Option<&StrikethroughStyle> {
+        StoredDecorationRun::strikethrough(self)
+    }
+}
+
 /// A line of text that has been shaped and decorated.
 #[derive(Clone, Default, Debug, Deref, DerefMut)]
 pub struct ShapedLine {
@@ -47,7 +176,7 @@ pub struct ShapedLine {
     pub(crate) layout: Arc<LineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 1]>,
+    pub(crate) decoration_runs: SmallVec<[StoredDecorationRun; 1]>,
 }
 
 impl ShapedLine {
@@ -195,20 +324,8 @@ impl ShapedLine {
             } else {
                 let left_len = split_point - decoration_offset;
                 let right_len = run_end - split_point;
-                left_decorations.push(DecorationRun {
-                    len: left_len,
-                    color: decoration.color,
-                    background_color: decoration.background_color,
-                    underline: decoration.underline,
-                    strikethrough: decoration.strikethrough,
-                });
-                right_decorations.push(DecorationRun {
-                    len: right_len,
-                    color: decoration.color,
-                    background_color: decoration.background_color,
-                    underline: decoration.underline,
-                    strikethrough: decoration.strikethrough,
-                });
+                left_decorations.push(decoration.with_len(left_len));
+                right_decorations.push(decoration.with_len(right_len));
             }
 
             decoration_offset = run_end;
@@ -328,13 +445,7 @@ impl<'a> ShapedLineCursor<'a> {
             let start = self.decoration_offset.max(previous_index as u32);
             let len = end.min(byte_index as u32) - start;
             if len > 0 || decoration.len == 0 {
-                decorations.push(DecorationRun {
-                    len,
-                    color: decoration.color,
-                    background_color: decoration.background_color,
-                    underline: decoration.underline,
-                    strikethrough: decoration.strikethrough,
-                });
+                decorations.push(decoration.with_len(len));
             }
             if end <= byte_index as u32 {
                 self.decoration_index += 1;
@@ -440,7 +551,7 @@ pub struct WrappedLine {
     pub(crate) layout: Arc<WrappedLineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 1]>,
+    pub(crate) decoration_runs: SmallVec<[StoredDecorationRun; 1]>,
 }
 
 impl WrappedLine {
@@ -509,17 +620,17 @@ struct DecorationCursor {
 }
 
 impl DecorationCursor {
-    fn seek<'a>(
+    fn seek<'a, R: DecorationRunView>(
         &mut self,
-        runs: &'a [DecorationRun],
+        runs: &'a [R],
         index: usize,
-    ) -> (Range<usize>, Option<&'a DecorationRun>) {
+    ) -> (Range<usize>, Option<&'a R>) {
         while index < self.start {
             self.ix -= 1;
-            self.start -= runs[self.ix].len as usize;
+            self.start -= runs[self.ix].len() as usize;
         }
         while let Some(run) = runs.get(self.ix) {
-            let end = self.start + run.len as usize;
+            let end = self.start + run.len() as usize;
             if index < end {
                 return (self.start..end, Some(run));
             }
@@ -530,9 +641,9 @@ impl DecorationCursor {
     }
 }
 
-fn paint_line(
+fn paint_line<R: DecorationRunView>(
     line: PlacedLine<'_>,
-    decoration_runs: &[DecorationRun],
+    decoration_runs: &[R],
     window: &mut Window,
     paint_underline: &mut dyn FnMut(
         Range<usize>,
@@ -552,7 +663,7 @@ fn paint_line(
         let mut glyph_state = window.glyph_paint_state();
         let has_decorations = decoration_runs
             .iter()
-            .any(|run| run.underline.is_some() || run.strikethrough.is_some());
+            .any(|run| run.underline().is_some() || run.strikethrough().is_some());
         let mut strikethroughs =
             SmallVec::<[(Point<Pixels>, Pixels, StrikethroughStyle); 1]>::new();
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
@@ -589,21 +700,20 @@ fn paint_line(
                             // Decorations without a color take the text color, so resolve
                             // it before comparing with the decoration being built.
                             let run_underline =
-                                style_run
-                                    .underline
-                                    .as_ref()
-                                    .map(|underline| UnderlineStyle {
-                                        color: Some(underline.color.unwrap_or(style_run.color)),
-                                        thickness: underline.thickness,
-                                        wavy: underline.wavy,
-                                    });
-                            let run_strikethrough =
-                                style_run.strikethrough.as_ref().map(|strikethrough| {
-                                    StrikethroughStyle {
-                                        color: Some(strikethrough.color.unwrap_or(style_run.color)),
-                                        thickness: strikethrough.thickness,
-                                    }
+                                style_run.underline().map(|underline| UnderlineStyle {
+                                    color: Some(underline.color.unwrap_or(style_run.color())),
+                                    thickness: underline.thickness,
+                                    wavy: underline.wavy,
                                 });
+                            let run_strikethrough =
+                                style_run
+                                    .strikethrough()
+                                    .map(|strikethrough| StrikethroughStyle {
+                                        color: Some(
+                                            strikethrough.color.unwrap_or(style_run.color()),
+                                        ),
+                                        thickness: strikethrough.thickness,
+                                    });
                             if let Some((_, underline_style, underline_range)) =
                                 &mut current_underline
                             {
@@ -633,7 +743,7 @@ fn paint_line(
                                 current_strikethrough.get_or_insert((glyph_x, run_strikethrough));
                             }
 
-                            color = style_run.color;
+                            color = style_run.color();
                         } else {
                             color = black();
                             finished_underline = current_underline.take();
@@ -757,10 +867,10 @@ fn paint_line(
 
 /// Painting backgrounds visits glyph runs and opens a layer, so callers skip it when there's
 /// nothing to paint.
-fn has_background(decoration_runs: &[DecorationRun]) -> bool {
+fn has_background<R: DecorationRunView>(decoration_runs: &[R]) -> bool {
     decoration_runs
         .iter()
-        .any(|run| run.background_color.is_some())
+        .any(|run| run.background_color().is_some())
 }
 
 /// For zero-advance text, extend the decoration half an em to the left so it
@@ -787,9 +897,9 @@ fn abutting_width(start: Pixels, end: Pixels, scale_factor: f32) -> Pixels {
     }
 }
 
-fn paint_line_background(
+fn paint_line_background<R: DecorationRunView>(
     line: PlacedLine<'_>,
-    decoration_runs: &[DecorationRun],
+    decoration_runs: &[R],
     window: &mut Window,
 ) -> Result<()> {
     window.paint_layer(|window| {
@@ -819,7 +929,7 @@ fn paint_line_background(
                         }
                     }
 
-                    let next = style_run.and_then(|run| run.background_color);
+                    let next = style_run.and_then(DecorationRunView::background_color);
                     if background == next {
                         continue;
                     }
@@ -898,7 +1008,7 @@ mod tests {
                 len: text.len(),
             }),
             text: SharedString::new(text),
-            decoration_runs: SmallVec::from(decorations.to_vec()),
+            decoration_runs: decorations.iter().cloned().map(Into::into).collect(),
         }
     }
 
@@ -974,13 +1084,24 @@ mod tests {
                         .unwrap();
                     let original = window.flatten_painted_scene().underlines.clone();
                     window.clear_painted_scene();
+                    let public_runs: Vec<DecorationRun> = line
+                        .decoration_runs
+                        .iter()
+                        .map(|run| DecorationRun {
+                            len: run.len,
+                            color: run.color,
+                            background_color: run.background_color(),
+                            underline: run.underline().copied(),
+                            strikethrough: run.strikethrough().copied(),
+                        })
+                        .collect();
                     line.layout
                         .paint(
                             origin,
                             line_height,
                             align,
                             align_width,
-                            &line.decoration_runs,
+                            &public_runs,
                             window,
                             cx,
                         )
@@ -1565,7 +1686,7 @@ mod tests {
                     len: 2,
                 }),
                 text: "ab".into(),
-                decoration_runs: SmallVec::from_iter([style]),
+                decoration_runs: SmallVec::from_iter([style.into()]),
             };
             window.clear_painted_scene();
             line.paint(
@@ -1934,7 +2055,7 @@ mod tests {
             }],
             None,
         );
-        line.decoration_runs = SmallVec::from(decorations.to_vec());
+        line.decoration_runs = decorations.iter().cloned().map(Into::into).collect();
         with_glyph_advance(line, if zero_advance { px(0.) } else { px(8.) })
     }
 
@@ -2267,7 +2388,7 @@ mod tests {
                 wrap_width: Some(width),
             }),
             text: "é".repeat(cells.len()).into(),
-            decoration_runs: spans.into_iter().map(|span| span.style).collect(),
+            decoration_runs: spans.into_iter().map(|span| span.style.into()).collect(),
         };
         test_glyph_scenes(cx, move |window, cx| {
             let origin = point(px(8.), px(8.));
@@ -2292,13 +2413,13 @@ mod tests {
                     for (col, &source) in chunk.iter().enumerate() {
                         let x = left + px(8.) * col;
                         let style = &line.decoration_runs[cells[source]];
-                        if let Some(color) = style.background_color {
+                        if let Some(color) = style.background_color() {
                             window.paint_quad(fill(
                                 Bounds::new(point(x, y), size(px(8.), height)),
                                 color,
                             ));
                         }
-                        if let Some(underline) = style.underline {
+                        if let Some(&underline) = style.underline() {
                             window.paint_underline(
                                 point(x, y + underline_y_offset(height, px(12.), px(4.))),
                                 px(8.),
@@ -2308,8 +2429,8 @@ mod tests {
                                 },
                             );
                         }
-                        if let Some(strike) = style.strikethrough {
-                            window.paint_strikethrough(point(x, y + px(11.)), px(8.), &strike);
+                        if let Some(strike) = style.strikethrough() {
+                            window.paint_strikethrough(point(x, y + px(11.)), px(8.), strike);
                         }
                         window
                             .paint_glyph(
@@ -2787,7 +2908,7 @@ mod tests {
                     {
                         assert_eq!(actual.len, expected.len);
                         assert_eq!(actual.color, expected.color);
-                        assert_eq!(actual.background_color, expected.background_color);
+                        assert_eq!(actual.background_color(), expected.background_color());
                     }
                     total_width += actual.width();
                     text.push_str(&actual.text);
@@ -3116,5 +3237,50 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn stored_decoration_run_stays_compact_and_boxes_extras() {
+        let stored_size = std::mem::size_of::<StoredDecorationRun>();
+        let public_size = std::mem::size_of::<DecorationRun>();
+        assert!(
+            stored_size <= 32,
+            "StoredDecorationRun grew to {stored_size} bytes (public DecorationRun is {public_size} bytes)"
+        );
+        assert!(
+            stored_size < public_size,
+            "StoredDecorationRun ({stored_size}) should be smaller than DecorationRun ({public_size})"
+        );
+
+        let plain = StoredDecorationRun::from(DecorationRun {
+            len: 4,
+            color: black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        assert!(plain.extras.is_none());
+        assert_eq!(plain.background_color(), None);
+        assert_eq!(plain.underline(), None);
+        assert_eq!(plain.strikethrough(), None);
+        let plain_split = plain.with_len(2);
+        assert_eq!(plain_split.len, 2);
+        assert!(plain_split.extras.is_none());
+
+        let decorated = StoredDecorationRun::from(DecorationRun {
+            len: 4,
+            color: black(),
+            background_color: Some(crate::red()),
+            underline: Some(UnderlineStyle::default()),
+            strikethrough: None,
+        });
+        assert!(decorated.extras.is_some());
+        assert_eq!(decorated.background_color(), Some(crate::red()));
+        assert!(decorated.underline().is_some());
+        assert_eq!(decorated.strikethrough(), None);
+        let decorated_split = decorated.with_len(2);
+        assert_eq!(decorated_split.len, 2);
+        assert_eq!(decorated_split.background_color(), Some(crate::red()));
+        assert!(decorated_split.underline().is_some());
     }
 }

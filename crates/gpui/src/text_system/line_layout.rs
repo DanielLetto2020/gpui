@@ -8494,7 +8494,7 @@ mod tests {
         let style = &single.decoration_runs[0];
         assert_eq!(style.len as usize, run.len);
         assert_eq!(style.color, run.color);
-        assert_eq!(style.background_color, run.background_color);
+        assert_eq!(style.background_color(), run.background_color);
     }
 
     #[test]

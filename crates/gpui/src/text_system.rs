@@ -958,18 +958,18 @@ impl WindowTextSystem {
             "text argument should not contain newlines"
         );
 
-        let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
+        let mut decoration_runs = SmallVec::<[StoredDecorationRun; 1]>::new();
         for run in runs {
             if let Some(last_run) = decoration_runs.last_mut()
                 && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-                && last_run.background_color == run.background_color
+                && last_run.underline() == run.underline.as_ref()
+                && last_run.strikethrough() == run.strikethrough.as_ref()
+                && last_run.background_color() == run.background_color
             {
                 last_run.len += run.len as u32;
                 continue;
             }
-            decoration_runs.push(run.decoration(run.len));
+            decoration_runs.push(run.stored_decoration(run.len));
         }
 
         let layout = self.layout_line(&text, font_size, runs, force_width);
@@ -1011,7 +1011,7 @@ impl WindowTextSystem {
             return Ok(SmallVec::from_buf([WrappedLine {
                 text,
                 layout,
-                decoration_runs: SmallVec::from_buf([run.decoration(run.len)]),
+                decoration_runs: SmallVec::from_buf([run.stored_decoration(run.len)]),
             }]));
         }
         let mut runs = runs.iter().filter(|run| run.len > 0);
@@ -1024,7 +1024,7 @@ impl WindowTextSystem {
         let mut process_line = |line_text: Either<SharedString, &str>, line_start, line_end| {
             font_runs.clear();
 
-            let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
+            let mut decoration_runs = SmallVec::<[StoredDecorationRun; 1]>::new();
             let mut run_start = line_start;
             while run_start < line_end {
                 let Some((run, run_remaining)) = current_run.as_mut() else {
@@ -1038,16 +1038,16 @@ impl WindowTextSystem {
                 // shaping, as in `font_runs`.
                 let decoration_changed = decoration_runs.last().is_none_or(|last_run| {
                     last_run.color != run.color
-                        || last_run.underline != run.underline
-                        || last_run.strikethrough != run.strikethrough
+                        || last_run.underline() != run.underline.as_ref()
+                        || last_run.strikethrough() != run.strikethrough.as_ref()
                 });
                 if !decoration_changed
                     && let Some(last_run) = decoration_runs.last_mut()
-                    && last_run.background_color == run.background_color
+                    && last_run.background_color() == run.background_color
                 {
                     last_run.len += run_len_within_line as u32;
                 } else {
-                    decoration_runs.push(run.decoration(run_len_within_line));
+                    decoration_runs.push(run.stored_decoration(run_len_within_line));
                 }
 
                 let font_id = self.resolve_font(&run.font);
@@ -1452,14 +1452,14 @@ impl TextRun {
             && *strikethrough == other.strikethrough
     }
 
-    fn decoration(&self, len: usize) -> DecorationRun {
-        DecorationRun {
-            len: len as u32,
-            color: self.color,
-            background_color: self.background_color,
-            underline: self.underline,
-            strikethrough: self.strikethrough,
-        }
+    fn stored_decoration(&self, len: usize) -> StoredDecorationRun {
+        StoredDecorationRun::new(
+            len as u32,
+            self.color,
+            self.background_color,
+            self.underline,
+            self.strikethrough,
+        )
     }
 
     #[cfg(all(target_os = "macos", test))]
