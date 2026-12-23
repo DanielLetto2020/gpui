@@ -336,11 +336,34 @@ impl ParsedSvg {
     }
 
     pub(crate) fn into_image(self, scale_factor: f32) -> Result<Arc<RenderImage>, usvg::Error> {
-        let mut image = rasterize_image(&self.tree, SvgSize::ScaleFactor(scale_factor))?;
-        if !self.contains_raster_image {
-            image.svg = Some(Arc::new(self));
+        if self.contains_raster_image {
+            return rasterize_image(&self.tree, SvgSize::ScaleFactor(scale_factor)).map(Arc::new);
         }
-        Ok(Arc::new(image))
+        let (size, layout_size) =
+            resolve_svg_image_size(&self.tree, SvgSize::ScaleFactor(scale_factor))?;
+        let (width, height) = svg_pixmap_dimensions(&self.tree, size, MAX_SIZE)?;
+        Ok(Arc::new(RenderImage::from_lazy_svg(
+            Arc::new(self),
+            Size::new(DevicePixels(width as i32), DevicePixels(height as i32)),
+            layout_size,
+        )))
+    }
+
+    pub(crate) fn rasterize_bgra_frame(&self, width: u32, height: u32) -> ImageFrame {
+        let pixmap = rasterize_tree(
+            &self.tree,
+            SvgSize::ExactSize(Size::new(
+                DevicePixels(width as i32),
+                DevicePixels(height as i32),
+            )),
+            MAX_SIZE,
+        )
+        .expect("validated SVG raster dimensions");
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut rgba = pixmap.take();
+        convert_to_bgra(&mut rgba);
+        ImageFrame::from_bgra(width, height, rgba, std::time::Duration::ZERO)
+            .expect("pixmap has exactly four bytes per pixel")
     }
 
     /// Dimensions of the atlas tile, limited to 64 MiB and both pixmap and atlas side limits.
@@ -393,9 +416,12 @@ impl ParsedSvg {
     }
 }
 
-fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg::Error> {
-    let (size, layout_size) = match size {
-        SvgSize::Size(_) | SvgSize::ExactSize(_) => (size, ImageLayoutSize::RasterScale(1.0)),
+fn resolve_svg_image_size(
+    tree: &usvg::Tree,
+    size: SvgSize,
+) -> Result<(SvgSize, ImageLayoutSize), usvg::Error> {
+    match size {
+        SvgSize::Size(_) | SvgSize::ExactSize(_) => Ok((size, ImageLayoutSize::RasterScale(1.0))),
         SvgSize::ScaleFactor(scale_factor) => {
             let raster_scale = scale_factor * SMOOTH_SVG_SCALE_FACTOR;
             let dimensions = tree.size();
@@ -414,9 +440,13 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
             } else {
                 ImageLayoutSize::RasterScale(SMOOTH_SVG_SCALE_FACTOR)
             };
-            (SvgSize::ScaleFactor(raster_scale), layout_size)
+            Ok((SvgSize::ScaleFactor(raster_scale), layout_size))
         }
-    };
+    }
+}
+
+fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg::Error> {
+    let (size, layout_size) = resolve_svg_image_size(tree, size)?;
     let pixmap = rasterize_tree(tree, size, MAX_SIZE)?;
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut rgba = pixmap.take();
@@ -496,11 +526,11 @@ fn cap_pixmap_sides(width: f32, height: f32, max_dimension: DevicePixels) -> (f3
     }
 }
 
-fn rasterize_tree(
+fn svg_pixmap_dimensions(
     tree: &usvg::Tree,
     size: SvgSize,
     max_dimension: DevicePixels,
-) -> Result<Pixmap, usvg::Error> {
+) -> Result<(u32, u32), usvg::Error> {
     let svg_size = tree.size();
     let (width, height) = match size {
         SvgSize::Size(size) => {
@@ -523,10 +553,22 @@ fn rasterize_tree(
         log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE:?})");
     }
     let (width, height) = cap_pixmap_sides(width, height, max_dimension);
+    let (width, height) = (width as u32, height as u32);
+    resvg::tiny_skia::IntSize::from_wh(width, height).ok_or(usvg::Error::InvalidSize)?;
+    Ok((width, height))
+}
+
+fn rasterize_tree(
+    tree: &usvg::Tree,
+    size: SvgSize,
+    max_dimension: DevicePixels,
+) -> Result<Pixmap, usvg::Error> {
+    let svg_size = tree.size();
+    let (width, height) = svg_pixmap_dimensions(tree, size, max_dimension)?;
 
     // Render the SVG to a pixmap with the specified width and height.
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
-        .ok_or(usvg::Error::InvalidSize)?;
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(width, height).ok_or(usvg::Error::InvalidSize)?;
 
     // A fractional scale can leave the requested size just beyond the last pixel.
     // Fit the entire document into the raster we actually allocated.
@@ -1262,5 +1304,73 @@ mod tests {
             (Some(first), Some(last)) => (last - first + 1) as f32,
             _ => 0.,
         })
+    }
+
+    #[test]
+    fn vector_svg_image_defers_cpu_rasterization_until_as_bytes_is_called() {
+        let renderer = test_renderer();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><rect width="1024" height="1024" fill="#ff0000"/></svg>"##;
+
+        for invalid in [0.0, -1.0, f32::NAN] {
+            let parsed = renderer.parse_svg(svg).expect("SVG should parse");
+            assert!(matches!(
+                parsed.into_image(invalid),
+                Err(usvg::Error::InvalidSize)
+            ));
+        }
+
+        let image = renderer
+            .parse_svg(svg)
+            .expect("SVG should parse")
+            .into_image(1.0)
+            .expect("lazy SVG image should construct");
+        assert!(!image.is_rasterized());
+        assert!(image.svg.is_some());
+        assert_eq!(image.frame_count(), 1);
+        assert_eq!(
+            image.size(0),
+            Size::new(DevicePixels(2048), DevicePixels(2048))
+        );
+        assert_eq!(
+            image.render_size(0),
+            Size::new(crate::px(1024.), crate::px(1024.))
+        );
+        assert_eq!(image.frame_duration(0), std::time::Duration::ZERO);
+        assert_eq!(image.size(1), Size::default());
+        assert!(image.as_bytes(1).is_none());
+        let _ = format!("{image:?}");
+        assert!(!image.is_rasterized());
+
+        let bytes = image.as_bytes(0).expect("frame 0 bytes");
+        assert!(image.is_rasterized());
+        assert_eq!(bytes.len(), 2048 * 2048 * 4);
+        let eager = rasterize_image(&image.svg.as_ref().unwrap().tree, SvgSize::ScaleFactor(1.0))
+            .expect("eager rasterization should succeed");
+        assert_eq!(bytes, eager.as_bytes(0).unwrap());
+    }
+
+    #[crate::test]
+    fn painting_vector_svg_img_does_not_materialize_render_image_bytes(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{ParentElement as _, Styled as _, div, img, point, px, size};
+
+        let renderer = test_renderer();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#00ff00"/></svg>"##;
+        let image = renderer
+            .parse_svg(svg)
+            .expect("SVG should parse")
+            .into_image(1.0)
+            .expect("lazy SVG image should construct");
+        assert!(!image.is_rasterized());
+
+        let cx = cx.add_empty_window();
+        let image_for_draw = image.clone();
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(128.), px(128.)),
+            move |_, _| div().child(img(image_for_draw).size(px(32.))),
+        );
+        assert!(!image.is_rasterized());
     }
 }

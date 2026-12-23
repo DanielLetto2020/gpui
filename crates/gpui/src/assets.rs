@@ -6,7 +6,7 @@ use std::{
     fmt,
     hash::Hash,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -234,6 +234,14 @@ pub(crate) enum ImageLayoutSize {
     Logical(Size<Pixels>),
 }
 
+enum RenderImageData {
+    Raster(SmallVec<[ImageFrame; 1]>),
+    LazySvg {
+        size: Size<DevicePixels>,
+        frame: OnceLock<ImageFrame>,
+    },
+}
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image
@@ -244,7 +252,7 @@ pub struct RenderImage {
     pub(crate) svg: Option<Arc<ParsedSvg>>,
     /// Число возвратов к первому кадру после первого показа. None означает показ без ограничения.
     pub(crate) repeat_count: Option<u32>,
-    data: SmallVec<[ImageFrame; 1]>,
+    data: RenderImageData,
 }
 
 impl PartialEq for RenderImage {
@@ -287,7 +295,32 @@ impl RenderImage {
             layout_size: ImageLayoutSize::RasterScale(1.0),
             svg: None,
             repeat_count,
-            data,
+            data: RenderImageData::Raster(data),
+        }
+    }
+
+    pub(crate) fn from_lazy_svg(
+        svg: Arc<ParsedSvg>,
+        size: Size<DevicePixels>,
+        layout_size: ImageLayoutSize,
+    ) -> Self {
+        Self {
+            id: ImageId::next(),
+            layout_size,
+            svg: Some(svg),
+            repeat_count: None,
+            data: RenderImageData::LazySvg {
+                size,
+                frame: OnceLock::new(),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_rasterized(&self) -> bool {
+        match &self.data {
+            RenderImageData::Raster(_) => true,
+            RenderImageData::LazySvg { frame, .. } => frame.get().is_some(),
         }
     }
 
@@ -300,25 +333,47 @@ impl RenderImage {
 
     /// Convert this image into a byte slice.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data.get(frame_index).map(ImageFrame::as_bytes)
+        match &self.data {
+            RenderImageData::Raster(frames) => frames.get(frame_index).map(ImageFrame::as_bytes),
+            RenderImageData::LazySvg { size, frame } => (frame_index == 0).then(|| {
+                frame
+                    .get_or_init(|| {
+                        self.svg
+                            .as_ref()
+                            .expect("lazy SVG image has parsed SVG")
+                            .rasterize_bgra_frame(size.width.0 as u32, size.height.0 as u32)
+                    })
+                    .as_bytes()
+            }),
+        }
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        self.data
-            .get(frame_index)
-            .map(ImageFrame::size)
-            .unwrap_or_default()
+        match &self.data {
+            RenderImageData::Raster(frames) => frames
+                .get(frame_index)
+                .map(ImageFrame::size)
+                .unwrap_or_default(),
+            RenderImageData::LazySvg { size, .. } => {
+                if frame_index == 0 {
+                    *size
+                } else {
+                    Size::default()
+                }
+            }
+        }
     }
 
     /// Get the logical size of the frame for display.
     pub(crate) fn render_size(&self, frame_index: usize) -> Size<Pixels> {
-        let Some(frame) = self.data.get(frame_index) else {
+        if frame_index >= self.frame_count() {
             return Size::default();
-        };
+        }
+        let size = self.size(frame_index);
         match self.layout_size {
             ImageLayoutSize::RasterScale(scale_factor) => {
-                frame.size().map(|v| (v.0 as f32 / scale_factor).into())
+                size.map(|v| (v.0 as f32 / scale_factor).into())
             }
             ImageLayoutSize::Logical(size) => size,
         }
@@ -326,15 +381,27 @@ impl RenderImage {
 
     /// Get the delay of this frame from the previous
     pub fn frame_duration(&self, frame_index: usize) -> Duration {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.delay)
-            .unwrap_or(Duration::from_millis(100))
+        match &self.data {
+            RenderImageData::Raster(frames) => frames
+                .get(frame_index)
+                .map(|frame| frame.delay)
+                .unwrap_or(Duration::from_millis(100)),
+            RenderImageData::LazySvg { .. } => {
+                if frame_index == 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(100)
+                }
+            }
+        }
     }
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            RenderImageData::Raster(frames) => frames.len(),
+            RenderImageData::LazySvg { .. } => 1,
+        }
     }
 }
 
@@ -342,7 +409,7 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(ImageFrame::size))
+            .field("size", &(self.frame_count() > 0).then(|| self.size(0)))
             .finish()
     }
 }
