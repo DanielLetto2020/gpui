@@ -30,15 +30,20 @@ type StackSafe<T> = stacksafe::StackSafe<T>;
 #[cfg(not(feature = "stacker"))]
 type StackSafe<T> = T;
 
+#[derive(Default)]
+struct DivExtras {
+    prepaint_listener: Option<ElementBox<PrepaintListener>>,
+    image_cache: Option<ElementBox<dyn ImageCacheProvider>>,
+    prepaint_order_fn: Option<ElementBox<PrepaintOrder>>,
+}
+
 /// Construct a new [`Div`] element
 #[track_caller]
 pub fn div() -> Div {
     Div {
         interactivity: Interactivity::boxed(),
         children: SmallVec::default(),
-        prepaint_listener: None,
-        image_cache: None,
-        prepaint_order_fn: None,
+        extras: None,
     }
 }
 
@@ -48,28 +53,31 @@ type PrepaintOrder = dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>;
 /// A [`Div`] element, the all-in-one element for building complex UIs in GPUI
 pub struct Div {
     // Kept out of line because builder methods move the `Div` by value on every call,
-    // and `Interactivity` is over a kilobyte.
+    // and `Interactivity` is large.
     interactivity: ElementBox<Interactivity>,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
-    prepaint_listener: Option<ElementBox<PrepaintListener>>,
-    image_cache: Option<ElementBox<dyn ImageCacheProvider>>,
-    prepaint_order_fn: Option<ElementBox<PrepaintOrder>>,
+    extras: Option<ElementBox<DivExtras>>,
 }
 
 impl Div {
+    fn extras_mut(&mut self) -> &mut DivExtras {
+        self.extras
+            .get_or_insert_with(|| ElementBox::new_with(DivExtras::default))
+    }
+
     /// Add a listener to be called when the children of this `Div` are prepainted.
     /// This allows you to store the [`Bounds`] of the children for later use.
     pub fn on_children_prepainted(
         mut self,
         listener: impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.prepaint_listener = Some(element_box!(listener, PrepaintListener));
+        self.extras_mut().prepaint_listener = Some(element_box!(listener, PrepaintListener));
         self
     }
 
     /// Add an image cache at the location of this div in the element tree.
     pub fn image_cache(mut self, cache: impl ImageCacheProvider) -> Self {
-        self.image_cache = Some(element_box!(cache, dyn ImageCacheProvider));
+        self.extras_mut().image_cache = Some(element_box!(cache, dyn ImageCacheProvider));
         self
     }
 
@@ -85,7 +93,7 @@ impl Div {
         mut self,
         order_fn: impl Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]> + 'static,
     ) -> Self {
-        self.prepaint_order_fn = Some(element_box!(order_fn, PrepaintOrder));
+        self.extras_mut().prepaint_order_fn = Some(element_box!(order_fn, PrepaintOrder));
         self
     }
 }
@@ -149,7 +157,7 @@ impl Element for Div {
         _prepaint: &mut Self::PrepaintState,
         builder: &mut crate::A11ySubtreeBuilder,
     ) {
-        if let Some(f) = self.interactivity.a11y_synthetic_children.take() {
+        if let Some(f) = self.interactivity.take_a11y_synthetic_children() {
             f(builder);
         }
     }
@@ -164,8 +172,9 @@ impl Element for Div {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut child_layout_ids = SmallVec::new();
         let image_cache = self
-            .image_cache
+            .extras
             .as_mut()
+            .and_then(|extras| extras.image_cache.as_mut())
             .map(|provider| provider.provide(window, cx));
 
         let layout_id = window.with_image_cache(image_cache, |window| {
@@ -205,18 +214,23 @@ impl Element for Div {
         cx: &mut App,
     ) -> Option<Hitbox> {
         let image_cache = self
-            .image_cache
+            .extras
             .as_mut()
+            .and_then(|extras| extras.image_cache.as_mut())
             .map(|provider| provider.provide(window, cx));
 
         self.interactivity
             .update_scroll_anchor(bounds.origin, window);
-        let scroll_handle = self.interactivity.tracked_scroll_handle.as_ref();
-        let report_bounds = self.prepaint_listener.is_some() || scroll_handle.is_some();
+        let scroll_handle = self.interactivity.tracked_scroll_handle();
+        let has_prepaint_listener = self
+            .extras
+            .as_ref()
+            .is_some_and(|extras| extras.prepaint_listener.is_some());
+        let report_bounds = has_prepaint_listener || scroll_handle.is_some();
         let mut children_bounds = Vec::new();
         let content_size = if request_layout.child_layout_ids.is_empty()
             || !(report_bounds
-                || self.interactivity.scroll_offset.is_some()
+                || self.interactivity.has_scroll_offset()
                 || cfg!(any(feature = "inspector", debug_assertions)))
         {
             Size::default()
@@ -243,7 +257,7 @@ impl Element for Div {
             (child_max - content_start).into()
         };
         if let Some(handle) = scroll_handle {
-            let scroll_bounds = if self.prepaint_listener.is_some() {
+            let scroll_bounds = if has_prepaint_listener {
                 children_bounds.clone()
             } else {
                 std::mem::take(&mut children_bounds)
@@ -268,7 +282,11 @@ impl Element for Div {
 
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
-                        if let Some(order_fn) = &self.prepaint_order_fn {
+                        if let Some(order_fn) = self
+                            .extras
+                            .as_ref()
+                            .and_then(|extras| extras.prepaint_order_fn.as_ref())
+                        {
                             let order = order_fn(window, cx);
                             let mut prepainted =
                                 SmallVec::<[bool; 8]>::from_elem(false, self.children.len());
@@ -301,7 +319,11 @@ impl Element for Div {
                         }
                     });
 
-                    if let Some(listener) = self.prepaint_listener.as_ref() {
+                    if let Some(listener) = self
+                        .extras
+                        .as_ref()
+                        .and_then(|extras| extras.prepaint_listener.as_ref())
+                    {
                         listener(children_bounds, window, cx);
                     }
                 });
@@ -323,8 +345,9 @@ impl Element for Div {
         cx: &mut App,
     ) {
         let image_cache = self
-            .image_cache
+            .extras
             .as_mut()
+            .and_then(|extras| extras.image_cache.as_mut())
             .map(|provider| provider.provide(window, cx));
 
         window.with_image_cache(image_cache, |window| {
@@ -570,5 +593,26 @@ mod tests {
     #[gpui::test]
     fn dynamic_prepaint_order_ignores_out_of_bounds_indices(cx: &mut TestAppContext) {
         dynamic_prepaint_order_paints_each_child_once(cx, smallvec::smallvec![99, 2, 0]);
+    }
+
+    #[gpui::test]
+    fn div_stays_compact_and_allocates_extras_lazily(cx: &mut crate::App) {
+        let div_size = std::mem::size_of::<Div>();
+        assert!(
+            div_size <= 96,
+            "Div grew to {div_size} bytes (expected <= 96 bytes)"
+        );
+
+        let scope = crate::window::ElementArenaScope::enter(&cx.element_arena);
+        let plain = div();
+        assert!(plain.extras.is_none());
+
+        let with_listener = div().on_children_prepainted(|_, _, _| {});
+        assert!(matches!(
+            with_listener.extras,
+            Some(crate::element::ElementBox::Arena(_))
+        ));
+        drop((plain, with_listener));
+        scope.exit(&cx.element_arena).clear(cx);
     }
 }
