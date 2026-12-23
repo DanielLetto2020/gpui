@@ -23,6 +23,7 @@ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 const INSTANCE_DATA_SHRINK_DIVISOR: u64 = 4;
 const INSTANCE_DATA_SHRINK_FRAMES: u32 = 64;
 const MAX_IDLE_PATH_SCRATCH_BYTES: usize = 64 * 1024;
+const MAX_IDLE_INSTANCE_SCRATCH_BYTES: usize = 64 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
@@ -291,6 +292,8 @@ struct CompactedInstances<T> {
     /// Prefix lengths for the source array when any items are kept.
     offsets: Vec<usize>,
     compacted: bool,
+    peak_low_items: usize,
+    peak_low_offsets: usize,
 }
 
 impl<T> Default for CompactedInstances<T> {
@@ -299,7 +302,57 @@ impl<T> Default for CompactedInstances<T> {
             items: Vec::new(),
             offsets: Vec::new(),
             compacted: false,
+            peak_low_items: 0,
+            peak_low_offsets: 0,
         }
+    }
+}
+
+impl<T> CompactedInstances<T> {
+    fn clear(&mut self) {
+        self.items.clear();
+        self.offsets.clear();
+        self.compacted = false;
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_add(
+                self.offsets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.items
+            .len()
+            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_add(
+                self.offsets
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+    }
+
+    fn record_peak(&mut self) {
+        self.peak_low_items = self.peak_low_items.max(self.items.len());
+        self.peak_low_offsets = self.peak_low_offsets.max(self.offsets.len());
+    }
+
+    fn shrink_to_peak(&mut self) {
+        self.items.shrink_to(self.peak_low_items.saturating_mul(2));
+        self.offsets
+            .shrink_to(self.peak_low_offsets.saturating_mul(2));
+        self.peak_low_items = 0;
+        self.peak_low_offsets = 0;
+    }
+
+    fn reset_low_tracking(&mut self) {
+        self.peak_low_items = 0;
+        self.peak_low_offsets = 0;
     }
 }
 
@@ -390,6 +443,7 @@ struct InstanceScratch {
     monochrome_sprites: CompactedInstances<gpui::MonochromeSprite>,
     subpixel_sprites: CompactedInstances<gpui::SubpixelSprite>,
     polychrome_sprites: CompactedInstances<gpui::PolychromeSprite>,
+    low_usage_frames: u32,
 }
 
 impl InstanceScratch {
@@ -430,6 +484,63 @@ impl InstanceScratch {
             monochrome_sprites: self.monochrome_sprites.items_or(&scene.monochrome_sprites),
             subpixel_sprites: self.subpixel_sprites.items_or(&scene.subpixel_sprites),
             polychrome_sprites: self.polychrome_sprites.items_or(&scene.polychrome_sprites),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active = false;
+        self.shadows.clear();
+        self.underlines.clear();
+        self.monochrome_sprites.clear();
+        self.subpixel_sprites.clear();
+        self.polychrome_sprites.clear();
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.shadows
+            .allocated_bytes()
+            .saturating_add(self.underlines.allocated_bytes())
+            .saturating_add(self.monochrome_sprites.allocated_bytes())
+            .saturating_add(self.subpixel_sprites.allocated_bytes())
+            .saturating_add(self.polychrome_sprites.allocated_bytes())
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.shadows
+            .used_bytes()
+            .saturating_add(self.underlines.used_bytes())
+            .saturating_add(self.monochrome_sprites.used_bytes())
+            .saturating_add(self.subpixel_sprites.used_bytes())
+            .saturating_add(self.polychrome_sprites.used_bytes())
+    }
+
+    fn finish_frame(&mut self) {
+        let allocated = self.allocated_bytes();
+        let used = self.used_bytes();
+        if allocated > MAX_IDLE_INSTANCE_SCRATCH_BYTES
+            && used <= allocated / (INSTANCE_DATA_SHRINK_DIVISOR as usize)
+        {
+            self.shadows.record_peak();
+            self.underlines.record_peak();
+            self.monochrome_sprites.record_peak();
+            self.subpixel_sprites.record_peak();
+            self.polychrome_sprites.record_peak();
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= INSTANCE_DATA_SHRINK_FRAMES {
+                self.shadows.shrink_to_peak();
+                self.underlines.shrink_to_peak();
+                self.monochrome_sprites.shrink_to_peak();
+                self.subpixel_sprites.shrink_to_peak();
+                self.polychrome_sprites.shrink_to_peak();
+                self.low_usage_frames = 0;
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.shadows.reset_low_tracking();
+            self.underlines.reset_low_tracking();
+            self.monochrome_sprites.reset_low_tracking();
+            self.subpixel_sprites.reset_low_tracking();
+            self.polychrome_sprites.reset_low_tracking();
         }
     }
 
@@ -2934,6 +3045,7 @@ impl WgpuRendererCore {
                 .collect::<SmallVec<[DamageRect; MAX_DAMAGE_REGIONS]>>();
             let mut scratch = std::mem::take(&mut self.instance_scratch);
             scratch.prepare(scene, &regions);
+            scratch.finish_frame();
             let slices = scratch.slices(scene);
             let result = self.write_instances_with_paths(
                 scene,
@@ -2946,7 +3058,8 @@ impl WgpuRendererCore {
             self.instance_scratch = scratch;
             result
         } else {
-            self.instance_scratch.active = false;
+            self.instance_scratch.clear();
+            self.instance_scratch.finish_frame();
             self.write_instances_with_paths(
                 scene,
                 &path_scratch,
@@ -8408,6 +8521,103 @@ fn fs_main() -> @location(0) vec4<f32> {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn instance_scratch_clears_on_full_frames_and_shrinks_after_sustained_low_usage() {
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: Point::default(),
+                size: Size {
+                    width: 64.0.into(),
+                    height: 64.0.into(),
+                },
+            },
+        };
+        let mut large_scene = Scene::default();
+        for i in 0..800u32 {
+            large_scene.insert_primitive(Shadow {
+                order: i,
+                blur_radius: 4.0.into(),
+                bounds: Bounds {
+                    origin: Point::new(2.0.into(), 2.0.into()),
+                    size: Size::new(16.0.into(), 16.0.into()),
+                },
+                shape_bounds: Bounds {
+                    origin: Point::new(4.0.into(), 4.0.into()),
+                    size: Size::new(12.0.into(), 12.0.into()),
+                },
+                content_mask: mask,
+                color: gpui::hsla(0.0, 0.0, 0.0, 0.25),
+                corner_radii: Corners::default(),
+                shape_corner_radii: Corners::default(),
+                inset: Default::default(),
+                corner_curve: Default::default(),
+                pad: 0,
+            });
+        }
+        large_scene.finish();
+        let region = [DamageRect::from_scissor((0, 0, 64, 64))];
+
+        let mut scratch = InstanceScratch::default();
+        scratch.prepare(&large_scene, &region);
+        scratch.finish_frame();
+        let peak_bytes = scratch.allocated_bytes();
+        assert!(peak_bytes > MAX_IDLE_INSTANCE_SCRATCH_BYTES);
+        assert_eq!(scratch.shadows.items.len(), 800);
+
+        // Full frames clear the scratch and release capacity after INSTANCE_DATA_SHRINK_FRAMES.
+        for _ in 0..INSTANCE_DATA_SHRINK_FRAMES - 1 {
+            scratch.clear();
+            scratch.finish_frame();
+            assert!(!scratch.active);
+            assert!(scratch.shadows.items.is_empty());
+            assert_eq!(scratch.allocated_bytes(), peak_bytes);
+        }
+        scratch.clear();
+        scratch.finish_frame();
+        assert_eq!(scratch.allocated_bytes(), 0);
+
+        // Small partial frames preserve items for the active frame and shrink down to 2x peak.
+        scratch.prepare(&large_scene, &region);
+        scratch.finish_frame();
+        let peak_bytes = scratch.allocated_bytes();
+        assert!(peak_bytes > MAX_IDLE_INSTANCE_SCRATCH_BYTES);
+
+        let mut small_scene = Scene::default();
+        for i in 0..4u32 {
+            small_scene.insert_primitive(Shadow {
+                order: i,
+                blur_radius: 4.0.into(),
+                bounds: Bounds {
+                    origin: Point::new(2.0.into(), 2.0.into()),
+                    size: Size::new(16.0.into(), 16.0.into()),
+                },
+                shape_bounds: Bounds {
+                    origin: Point::new(4.0.into(), 4.0.into()),
+                    size: Size::new(12.0.into(), 12.0.into()),
+                },
+                content_mask: mask,
+                color: gpui::hsla(0.0, 0.0, 0.0, 0.25),
+                corner_radii: Corners::default(),
+                shape_corner_radii: Corners::default(),
+                inset: Default::default(),
+                corner_curve: Default::default(),
+                pad: 0,
+            });
+        }
+        small_scene.finish();
+
+        for _ in 0..INSTANCE_DATA_SHRINK_FRAMES - 1 {
+            scratch.prepare(&small_scene, &region);
+            scratch.finish_frame();
+            assert_eq!(scratch.shadows.items.len(), 4);
+            assert_eq!(scratch.allocated_bytes(), peak_bytes);
+        }
+        scratch.prepare(&small_scene, &region);
+        scratch.finish_frame();
+        assert_eq!(scratch.shadows.items.len(), 4);
+        assert!(scratch.allocated_bytes() < peak_bytes / 4);
     }
 }
 
