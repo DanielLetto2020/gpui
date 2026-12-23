@@ -5,12 +5,13 @@ use gpui::{
     EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage, EffectShader,
     EffectStep, EffectTarget, EffectTexture, PlacedEffect, effect_scissor,
 };
-use std::rc::Weak;
-use wgpu::util::DeviceExt;
+use std::{num::NonZeroU64, rc::Weak};
 
 /// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
 const POOL_BYTES: u64 = 128 << 20;
-/// How many frames a temporary texture survives without being used.
+/// Initial capacity for each reusable backdrop-effect parameter buffer slab.
+const INITIAL_SLAB_BYTES: u64 = 4096;
+/// How many frames a temporary texture or parameter slab survives without being used.
 const IDLE_FRAMES: u64 = 2;
 
 type DrawKey = (
@@ -39,8 +40,93 @@ pub(super) struct Effects {
     pool: Vec<PooledTexture>,
     pool_bytes_limit: u64,
     images: FxHashMap<*const EffectImage, CachedImage>,
+    uniform_slab: BufferSlab,
+    storage_slab: BufferSlab,
+    staging: Vec<u8>,
     frame: u64,
     run: u64,
+}
+
+struct BufferSlab {
+    label: &'static str,
+    usage: wgpu::BufferUsages,
+    alignment: u64,
+    buffer: Option<wgpu::Buffer>,
+    cursor: u64,
+    last_used: u64,
+}
+
+impl BufferSlab {
+    fn new(label: &'static str, usage: wgpu::BufferUsages, alignment: u64) -> Self {
+        Self {
+            label,
+            usage,
+            alignment,
+            buffer: None,
+            cursor: 0,
+            last_used: 0,
+        }
+    }
+
+    fn begin_frame(&mut self, frame: u64) {
+        self.cursor = 0;
+        if self.last_used.saturating_add(IDLE_FRAMES) < frame {
+            self.buffer = None;
+        }
+    }
+
+    fn release(&mut self) {
+        self.buffer = None;
+        self.cursor = 0;
+    }
+
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: u64,
+        values: &[f32],
+        padded_size: u64,
+        staging: &mut Vec<u8>,
+    ) -> (wgpu::Buffer, u64, NonZeroU64) {
+        let mut offset = self.cursor.next_multiple_of(self.alignment);
+        let end = offset.checked_add(padded_size);
+        let needs_alloc = match (&self.buffer, end) {
+            (Some(buffer), Some(end)) => end > buffer.size(),
+            (None, _) | (_, None) => true,
+        };
+        if needs_alloc {
+            let old_size = self.buffer.as_ref().map_or(0, wgpu::Buffer::size);
+            let min_size = padded_size.max(INITIAL_SLAB_BYTES);
+            let target = min_size.max(old_size.saturating_mul(2));
+            let new_size = target
+                .checked_next_power_of_two()
+                .unwrap_or(target)
+                .min(device.limits().max_buffer_size)
+                .max(padded_size);
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: new_size,
+                usage: self.usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            offset = 0;
+        }
+        let buffer = self.buffer.as_ref().expect("slab buffer allocated").clone();
+        self.cursor = offset.saturating_add(padded_size);
+        self.last_used = frame;
+        let raw: &[u8] = bytemuck::cast_slice(values);
+        if raw.len() as u64 == padded_size {
+            queue.write_buffer(&buffer, offset, raw);
+        } else {
+            staging.clear();
+            staging.extend_from_slice(raw);
+            staging.resize(padded_size as usize, 0);
+            queue.write_buffer(&buffer, offset, staging);
+        }
+        let size = NonZeroU64::new(padded_size).expect("parameter binding is non-empty");
+        (buffer, offset, size)
+    }
 }
 
 struct PooledTexture {
@@ -96,7 +182,11 @@ struct Sources<'a> {
 enum Resource {
     Texture(wgpu::TextureView),
     Sampler(wgpu::Sampler),
-    Buffer(wgpu::Buffer),
+    Buffer {
+        buffer: wgpu::Buffer,
+        offset: u64,
+        size: NonZeroU64,
+    },
 }
 
 /// Splits effects that follow each other into groups in which no effect reads what another draws.
@@ -138,6 +228,17 @@ impl Effects {
             pool: Vec::new(),
             pool_bytes_limit: POOL_BYTES,
             images: Default::default(),
+            uniform_slab: BufferSlab::new(
+                "effect_uniform_slab",
+                wgpu::BufferUsages::UNIFORM,
+                u64::from(limits.min_uniform_buffer_offset_alignment).max(16),
+            ),
+            storage_slab: BufferSlab::new(
+                "effect_storage_slab",
+                wgpu::BufferUsages::STORAGE,
+                u64::from(limits.min_storage_buffer_offset_alignment).max(4),
+            ),
+            staging: Vec::new(),
             frame: 0,
             run: 0,
         }
@@ -184,6 +285,11 @@ impl Effects {
         }
         self.images
             .retain(|_, image| image.owner.strong_count() > 0);
+        self.uniform_slab.begin_frame(frame);
+        self.storage_slab.begin_frame(frame);
+        if self.uniform_slab.buffer.is_none() {
+            self.staging = Vec::new();
+        }
         if !has_effects {
             self.trim(None);
         }
@@ -194,11 +300,14 @@ impl Effects {
         }
     }
 
-    /// Drops the textures that are only needed while a frame is drawn.
+    /// Drops the textures and parameter slabs that are only needed while a frame is drawn.
     pub(super) fn release_temporaries(&mut self) {
         self.pool.clear();
         self.pool.shrink_to_fit();
         self.snapshot = None;
+        self.uniform_slab.release();
+        self.storage_slab.release();
+        self.staging = Vec::new();
     }
 
     /// Forgets the images, whose steps may sit in an encoder that was never submitted.
@@ -248,12 +357,19 @@ impl Effects {
                 copy_stale_areas(encoder, frame.texture, snapshot, &mut runs);
             }
             if let Err(error) = self
-                .run_computes(device, encoder, snapshot.as_ref(), &mut runs)
+                .run_computes(device, queue, encoder, snapshot.as_ref(), &mut runs)
                 .and_then(|()| {
-                    self.run_offscreen_draws(device, encoder, snapshot.as_ref(), &mut runs)
+                    self.run_offscreen_draws(device, queue, encoder, snapshot.as_ref(), &mut runs)
                 })
                 .and_then(|()| {
-                    self.run_frame_draws(device, encoder, frame, snapshot.as_ref(), &mut runs)
+                    self.run_frame_draws(
+                        device,
+                        queue,
+                        encoder,
+                        frame,
+                        snapshot.as_ref(),
+                        &mut runs,
+                    )
                 })
             {
                 result = Err(error);
@@ -368,11 +484,13 @@ impl Effects {
                     EffectBinding::Image(image) => {
                         self.prepare_image(device, queue, encoder, frame_format, image)?;
                     }
-                    EffectBinding::Uniform(values) => anyhow::ensure!(
-                        size_of_val(&**values) as u64
-                            <= device.limits().max_uniform_buffer_binding_size,
-                        "an effect uniform is too large"
-                    ),
+                    EffectBinding::Uniform(values) => {
+                        let padded_size = (values.len().max(1).next_multiple_of(4) * 4) as u64;
+                        anyhow::ensure!(
+                            padded_size <= device.limits().max_uniform_buffer_binding_size,
+                            "an effect uniform is too large"
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -499,10 +617,10 @@ impl Effects {
                     match step {
                         EffectStep::Compute { .. } => {
                             let mut pass = encoder.begin_compute_pass(&Default::default());
-                            self.encode_compute(device, &mut pass, step, &sources)?;
+                            self.encode_compute(device, queue, &mut pass, step, &sources)?;
                         }
                         EffectStep::Draw { .. } => {
-                            self.draw_offscreen(device, encoder, step, &sources)?;
+                            self.draw_offscreen(device, queue, encoder, step, &sources)?;
                         }
                     }
                 }
@@ -612,6 +730,7 @@ impl Effects {
     fn run_computes(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         snapshot: Option<&wgpu::Texture>,
         runs: &mut [Run<'_>],
@@ -637,7 +756,7 @@ impl Effects {
                     snapshot,
                     image: None,
                 };
-                self.encode_compute(device, &mut pass, step, &sources)?;
+                self.encode_compute(device, queue, &mut pass, step, &sources)?;
                 run.next += 1;
             }
         }
@@ -647,6 +766,7 @@ impl Effects {
     fn encode_compute(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         pass: &mut wgpu::ComputePass<'_>,
         step: &EffectStep,
         sources: &Sources<'_>,
@@ -666,8 +786,13 @@ impl Effects {
             sources.image.map(|image| image.0),
         )?;
         let pipeline = self.compute_pipeline(device, shader, entry, entries)?;
-        let bind_group =
-            self.bind_group(device, step, &pipeline.get_bind_group_layout(0), sources)?;
+        let bind_group = self.bind_group(
+            device,
+            queue,
+            step,
+            &pipeline.get_bind_group_layout(0),
+            sources,
+        )?;
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(workgroups[0], workgroups[1], 1);
@@ -677,6 +802,7 @@ impl Effects {
     fn run_offscreen_draws(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         snapshot: Option<&wgpu::Texture>,
         runs: &mut [Run<'_>],
@@ -693,7 +819,7 @@ impl Effects {
                     snapshot,
                     image: None,
                 };
-                self.draw_offscreen(device, encoder, step, &sources)?;
+                self.draw_offscreen(device, queue, encoder, step, &sources)?;
                 run.next += 1;
             }
         }
@@ -703,6 +829,7 @@ impl Effects {
     fn draw_offscreen(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         step: &EffectStep,
         sources: &Sources<'_>,
@@ -734,9 +861,15 @@ impl Effects {
             None => Some([0, 0, width, height]),
         };
         match scissor {
-            Some(scissor) => {
-                self.encode_draw(device, &mut pass, step, texture.format(), scissor, sources)
-            }
+            Some(scissor) => self.encode_draw(
+                device,
+                queue,
+                &mut pass,
+                step,
+                texture.format(),
+                scissor,
+                sources,
+            ),
             None => Ok(()),
         }
     }
@@ -744,6 +877,7 @@ impl Effects {
     fn run_frame_draws(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         frame: &Frame<'_>,
         snapshot: Option<&wgpu::Texture>,
@@ -783,6 +917,7 @@ impl Effects {
                     };
                     self.encode_draw(
                         device,
+                        queue,
                         &mut pass,
                         step,
                         frame.view_format,
@@ -797,9 +932,11 @@ impl Effects {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn encode_draw(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
         step: &EffectStep,
         format: wgpu::TextureFormat,
@@ -824,8 +961,13 @@ impl Effects {
         )?;
         let pipeline =
             self.draw_pipeline(device, shader, vertex, fragment, *blend, format, entries)?;
-        let bind_group =
-            self.bind_group(device, step, &pipeline.get_bind_group_layout(0), sources)?;
+        let bind_group = self.bind_group(
+            device,
+            queue,
+            step,
+            &pipeline.get_bind_group_layout(0),
+            sources,
+        )?;
         pass.set_pipeline(&pipeline);
         pass.set_scissor_rect(x, y, width, height);
         pass.set_bind_group(0, &bind_group, &[]);
@@ -836,6 +978,7 @@ impl Effects {
     fn bind_group(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         step: &EffectStep,
         layout: &wgpu::BindGroupLayout,
         sources: &Sources<'_>,
@@ -843,7 +986,7 @@ impl Effects {
         let resources = step
             .bindings()
             .iter()
-            .map(|binding| self.resolve(device, binding, step.target(), sources))
+            .map(|binding| self.resolve(device, queue, binding, step.target(), sources))
             .collect::<Result<Vec<_>>>()?;
         let entries: Vec<_> = resources
             .iter()
@@ -853,7 +996,15 @@ impl Effects {
                 resource: match resource {
                     Resource::Texture(view) => wgpu::BindingResource::TextureView(view),
                     Resource::Sampler(sampler) => wgpu::BindingResource::Sampler(sampler),
-                    Resource::Buffer(buffer) => buffer.as_entire_binding(),
+                    Resource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    } => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer,
+                        offset: *offset,
+                        size: Some(*size),
+                    }),
                 },
             })
             .collect();
@@ -867,6 +1018,7 @@ impl Effects {
     fn resolve(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         binding: &EffectBinding,
         target: EffectTarget,
         sources: &Sources<'_>,
@@ -879,16 +1031,6 @@ impl Effects {
         };
         let all_mips =
             |texture: &wgpu::Texture| Resource::Texture(texture.create_view(&Default::default()));
-        // Every draw gets its own buffer: queued writes all land before the frame's commands run.
-        let buffer = |contents: &[f32], usage| {
-            Resource::Buffer(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("effect_buffer"),
-                    contents: bytemuck::cast_slice(contents),
-                    usage,
-                }),
-            )
-        };
         Ok(match binding {
             EffectBinding::Frame => {
                 all_mips(sources.snapshot.context("the frame isn't available")?)
@@ -928,14 +1070,47 @@ impl Effects {
             ),
             EffectBinding::Uniform(values) => {
                 // A uniform block's size is a multiple of 16 bytes.
-                let mut padded = values.to_vec();
-                padded.resize(values.len().max(1).next_multiple_of(4), 0.);
-                buffer(&padded, wgpu::BufferUsages::UNIFORM)
+                let padded_size = (values.len().max(1).next_multiple_of(4) * 4) as u64;
+                let (buffer, offset, size) = self.uniform_slab.write(
+                    device,
+                    queue,
+                    self.frame,
+                    values,
+                    padded_size,
+                    &mut self.staging,
+                );
+                Resource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                }
             }
             EffectBinding::Storage(values) if values.is_empty() => {
-                buffer(&[0.], wgpu::BufferUsages::STORAGE)
+                let (buffer, offset, size) =
+                    self.storage_slab
+                        .write(device, queue, self.frame, &[0.], 4, &mut self.staging);
+                Resource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                }
             }
-            EffectBinding::Storage(values) => buffer(values, wgpu::BufferUsages::STORAGE),
+            EffectBinding::Storage(values) => {
+                let byte_len = size_of_val(&**values) as u64;
+                let (buffer, offset, size) = self.storage_slab.write(
+                    device,
+                    queue,
+                    self.frame,
+                    values,
+                    byte_len,
+                    &mut self.staging,
+                );
+                Resource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                }
+            }
         })
     }
 
@@ -1551,6 +1726,112 @@ mod tests {
         renderer.core.effects.release_temporaries();
         assert!(renderer.core.effects.pool.is_empty());
         assert!(renderer.core.effects.snapshot.is_none());
+        assert!(renderer.core.effects.uniform_slab.buffer.is_none());
+        assert!(renderer.core.effects.storage_slab.buffer.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn effect_parameter_slabs_reuse_buffers_grow_mid_frame_and_drop_when_idle() -> anyhow::Result<()>
+    {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let image = test_effects::green_image();
+        let mut two_effects = Scene::default();
+        two_effects.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(
+            &mut two_effects,
+            test_effects::channel_rotation([0., 0., 32., 64.], SIZE),
+            64.,
+        );
+        paint(
+            &mut two_effects,
+            test_effects::image_over(image, [32., 0., 32., 64.], SIZE),
+            64.,
+        );
+        two_effects.finish();
+
+        // First frame allocates the uniform slab and draws both effects at distinct offsets.
+        let rendered = renderer.render_scene_to_image(&two_effects, size())?;
+        assert_eq!(pixel(&rendered, 16, 32), BLUE);
+        assert_eq!(pixel(&rendered, 48, 32), GREEN);
+        let first_slab = renderer
+            .core
+            .effects
+            .uniform_slab
+            .buffer
+            .clone()
+            .expect("uniform slab allocated");
+        assert!(renderer.core.effects.uniform_slab.cursor > 0);
+
+        // Second frame reuses the exact same slab buffer.
+        let rendered = renderer.render_scene_to_image(&two_effects, size())?;
+        assert_eq!(pixel(&rendered, 16, 32), BLUE);
+        assert_eq!(pixel(&rendered, 48, 32), GREEN);
+        assert_eq!(
+            renderer.core.effects.uniform_slab.buffer.as_ref(),
+            Some(&first_slab)
+        );
+
+        // Shrink the slab so the second effect forces mid-frame growth; the first draw must keep its data.
+        let tiny_size = renderer.core.effects.uniform_slab.alignment.max(32);
+        let tiny_buffer = renderer
+            .core
+            .resources
+            .device
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tiny_uniform_slab"),
+                size: tiny_size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        renderer.core.effects.uniform_slab.buffer = Some(tiny_buffer.clone());
+        let rendered = renderer.render_scene_to_image(&two_effects, size())?;
+        assert_eq!(pixel(&rendered, 16, 32), BLUE);
+        assert_eq!(pixel(&rendered, 48, 32), GREEN);
+        let grown_slab = renderer
+            .core
+            .effects
+            .uniform_slab
+            .buffer
+            .as_ref()
+            .expect("grown uniform slab");
+        assert_ne!(grown_slab, &tiny_buffer);
+        assert!(grown_slab.size() >= INITIAL_SLAB_BYTES);
+
+        // Empty frames retain the slab during IDLE_FRAMES and release it afterward.
+        for _ in 0..IDLE_FRAMES {
+            renderer.render_scene(&Scene::default(), size())?;
+            assert!(renderer.core.effects.uniform_slab.buffer.is_some());
+        }
+        renderer.render_scene(&Scene::default(), size())?;
+        assert!(renderer.core.effects.uniform_slab.buffer.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn buffer_slab_aligns_offsets_pads_data_and_releases_on_idle() -> anyhow::Result<()> {
+        let renderer = WgpuHeadlessRenderer::new()?;
+        let device = &renderer.core.resources.device;
+        let queue = &renderer.core.resources.queue;
+        let mut slab = BufferSlab::new("test_storage_slab", wgpu::BufferUsages::STORAGE, 64);
+        let mut staging = Vec::new();
+
+        slab.begin_frame(1);
+        let (buf1, off1, size1) = slab.write(device, queue, 1, &[1.0], 16, &mut staging);
+        let (buf2, off2, size2) = slab.write(device, queue, 1, &[2.0, 3.0], 8, &mut staging);
+        assert_eq!(off1, 0);
+        assert_eq!(size1.get(), 16);
+        assert_eq!(off2, 64);
+        assert_eq!(size2.get(), 8);
+        assert_eq!(buf1, buf2);
+        assert_eq!(staging.len(), 16);
+        assert!(staging[4..].iter().all(|&b| b == 0));
+
+        slab.begin_frame(1 + IDLE_FRAMES);
+        assert!(slab.buffer.is_some());
+        assert_eq!(slab.cursor, 0);
+        slab.begin_frame(2 + IDLE_FRAMES);
+        assert!(slab.buffer.is_none());
         Ok(())
     }
 }
