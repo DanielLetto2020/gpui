@@ -62,11 +62,11 @@ impl Window {
     ) {
         listeners.clear();
         for node_id in path {
-            for listener in &self
+            for listener in self
                 .rendered_frame
                 .dispatch_tree
                 .node(node_id)
-                .action_listeners
+                .action_listeners()
             {
                 if listener.action_type == action_type {
                     listeners.push(Rc::clone(&listener.listener));

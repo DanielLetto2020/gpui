@@ -9125,7 +9125,7 @@ impl Window {
         for node_id in dispatch_path {
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
 
-            let Some(listeners) = &node.keyboard_listeners else {
+            let Some(listeners) = node.keyboard_listeners() else {
                 continue;
             };
             for key_listener in listeners.keys.clone() {
@@ -9140,7 +9140,7 @@ impl Window {
         for node_id in dispatch_path.iter().rev() {
             // Handle low level key events
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            let Some(listeners) = &node.keyboard_listeners else {
+            let Some(listeners) = node.keyboard_listeners() else {
                 continue;
             };
             for key_listener in listeners.keys.clone() {
@@ -9163,7 +9163,7 @@ impl Window {
         };
         for node_id in dispatch_path.iter().rev() {
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            let Some(listeners) = &node.keyboard_listeners else {
+            let Some(listeners) = node.keyboard_listeners() else {
                 continue;
             };
             for listener in listeners.modifiers.clone() {
@@ -9507,7 +9507,7 @@ impl Window {
         dispatch_tree
             .dispatch_path(node_id)
             .iter()
-            .filter_map(move |&node_id| dispatch_tree.node(node_id).context.clone())
+            .filter_map(move |&node_id| dispatch_tree.node(node_id).context().cloned())
             .collect()
     }
 
@@ -9600,7 +9600,7 @@ impl Window {
         let context_stack: Vec<_> = dispatch_tree
             .dispatch_path(Some(node_id))
             .into_iter()
-            .filter_map(|node_id| dispatch_tree.node(node_id).context.clone())
+            .filter_map(|node_id| dispatch_tree.node(node_id).context().cloned())
             .collect();
         Some(context_stack)
     }

@@ -165,10 +165,15 @@ pub(crate) struct KeyboardListeners {
 }
 
 #[derive(Default)]
+struct DispatchNodeExtras {
+    keyboard_listeners: Option<Box<KeyboardListeners>>,
+    action_listeners: Vec<DispatchActionListener>,
+    context: Option<KeyContext>,
+}
+
+#[derive(Default)]
 pub(crate) struct DispatchNode {
-    pub(crate) keyboard_listeners: Option<Box<KeyboardListeners>>,
-    pub(crate) action_listeners: Vec<DispatchActionListener>,
-    pub(crate) context: Option<KeyContext>,
+    extras: Option<Box<DispatchNodeExtras>>,
     focus_id: Option<FocusId>,
     view_id: Option<EntityId>,
     parent: Option<DispatchNodeId>,
@@ -341,17 +346,15 @@ impl DispatchTree {
                 parent,
                 view: node.view_id.is_some(),
                 focusable: node.focus_id.is_some(),
-                context: node.context.clone(),
+                context: node.context().cloned(),
                 keys: node
-                    .keyboard_listeners
-                    .as_ref()
+                    .keyboard_listeners()
                     .map_or(0, |listeners| listeners.keys.len()),
                 modifiers: node
-                    .keyboard_listeners
-                    .as_ref()
+                    .keyboard_listeners()
                     .map_or(0, |listeners| listeners.modifiers.len()),
                 actions: node
-                    .action_listeners
+                    .action_listeners()
                     .iter()
                     .map(|listener| listener.action_type)
                     .collect(),
@@ -428,7 +431,7 @@ impl DispatchTree {
             if let Some(view_id) = active_node.view_id {
                 self.view_stack.push(view_id)
             }
-            if let Some(context) = active_node.context.clone() {
+            if let Some(context) = active_node.context().cloned() {
                 self.context_stack.push(context);
             }
         } else {
@@ -441,7 +444,7 @@ impl DispatchTree {
                     break;
                 }
                 let node = &self.nodes[node_id.0];
-                if let Some(context) = node.context.clone() {
+                if let Some(context) = node.context().cloned() {
                     self.context_stack.push(context);
                 }
                 if let Some(view_id) = node.view_id {
@@ -465,7 +468,7 @@ impl DispatchTree {
 
     pub(crate) fn set_key_context(&mut self, context: KeyContext) {
         let node = self.active_node();
-        if node.context.replace(context.clone()).is_some() {
+        if node.extras_mut().context.replace(context.clone()).is_some() {
             *self.context_stack.last_mut().unwrap() = context;
         } else {
             self.context_stack.push(context);
@@ -499,7 +502,7 @@ impl DispatchTree {
 
     pub(crate) fn pop_node(&mut self) {
         let node = &self.nodes[self.active_node_id().unwrap().0];
-        if node.context.is_some() {
+        if node.context().is_some() {
             self.context_stack.pop();
         }
         if node.view_id.is_some() {
@@ -657,6 +660,7 @@ impl DispatchTree {
 
     pub(crate) fn on_key_event(&mut self, listener: KeyListener) {
         self.active_node()
+            .extras_mut()
             .keyboard_listeners
             .get_or_insert_default()
             .keys
@@ -665,6 +669,7 @@ impl DispatchTree {
 
     pub(crate) fn on_modifiers_changed(&mut self, listener: ModifiersChangedListener) {
         self.active_node()
+            .extras_mut()
             .keyboard_listeners
             .get_or_insert_default()
             .modifiers
@@ -677,6 +682,7 @@ impl DispatchTree {
         listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
     ) {
         self.active_node()
+            .extras_mut()
             .action_listeners
             .push(DispatchActionListener {
                 action_type,
@@ -732,7 +738,7 @@ impl DispatchTree {
         let mut actions = Vec::<Box<dyn Action>>::new();
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
-            for DispatchActionListener { action_type, .. } in &node.action_listeners {
+            for DispatchActionListener { action_type, .. } in node.action_listeners() {
                 if let Err(ix) = actions.binary_search_by_key(action_type, |a| a.as_any().type_id())
                 {
                     // Intentionally silence these errors without logging.
@@ -755,8 +761,9 @@ impl DispatchTree {
         let mut listeners = SmallVec::<[&[DispatchActionListener]; 32]>::new();
         while let Some(node_id) = target {
             let node = self.node(node_id);
-            if !node.action_listeners.is_empty() {
-                listeners.push(&node.action_listeners);
+            let action_listeners = node.action_listeners();
+            if !action_listeners.is_empty() {
+                listeners.push(action_listeners);
             }
             target = node.parent;
         }
@@ -808,7 +815,7 @@ impl DispatchTree {
     ) -> (SmallVec<[KeyBinding; 1]>, bool, Vec<KeyContext>) {
         let context_stack: Vec<KeyContext> = dispatch_path
             .iter()
-            .filter_map(|node_id| self.node(*node_id).context.clone())
+            .filter_map(|node_id| self.node(*node_id).context().cloned())
             .collect();
 
         let (bindings, partial) = self
@@ -1006,10 +1013,30 @@ impl DispatchTree {
 }
 
 impl DispatchNode {
+    pub(crate) fn keyboard_listeners(&self) -> Option<&KeyboardListeners> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.keyboard_listeners.as_deref())
+    }
+
+    pub(crate) fn action_listeners(&self) -> &[DispatchActionListener] {
+        self.extras
+            .as_ref()
+            .map_or(&[], |extras| &extras.action_listeners)
+    }
+
+    pub(crate) fn context(&self) -> Option<&KeyContext> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.context.as_ref())
+    }
+
+    fn extras_mut(&mut self) -> &mut DispatchNodeExtras {
+        self.extras.get_or_insert_default()
+    }
+
     fn clear_paint_state(&mut self) {
-        self.keyboard_listeners = None;
-        self.action_listeners.clear();
-        self.context = None;
+        self.extras = None;
     }
 }
 
@@ -4027,8 +4054,8 @@ mod tests {
         assert_eq!(tree.nodes.len(), 501);
         assert_eq!(tree.focusable_node_id(cached_focus), Some(cached_node));
         assert_eq!(
-            tree.node(cached_node).context,
-            Some(KeyContext::parse("CachedPanel").unwrap())
+            tree.node(cached_node).context(),
+            Some(&KeyContext::parse("CachedPanel").unwrap())
         );
         let _ = tree.snapshot_live_nodes(&[root, cached_node]);
 
@@ -4054,10 +4081,18 @@ mod tests {
             );
         }
         tree.pop_node();
-        assert!(tree.nodes[id.0].action_listeners.capacity() >= 100);
+        assert!(
+            tree.nodes[id.0]
+                .extras
+                .as_ref()
+                .unwrap()
+                .action_listeners
+                .capacity()
+                >= 100
+        );
 
         tree.free_nodes([id]);
-        assert_eq!(tree.nodes[id.0].action_listeners.capacity(), 0);
+        assert!(tree.nodes[id.0].extras.is_none());
     }
 
     #[test]
@@ -4078,6 +4113,36 @@ mod tests {
         tree.clear_paint_state([child]);
         let node = tree.node(child);
         assert_eq!(node.parent, Some(root));
-        assert!(node.keyboard_listeners.is_none());
+        assert!(node.keyboard_listeners().is_none());
+        assert!(node.extras.is_none());
+    }
+
+    #[test]
+    fn dispatch_node_keeps_cold_fields_out_of_line() {
+        let node_size = std::mem::size_of::<super::DispatchNode>();
+        assert!(
+            node_size <= 40,
+            "DispatchNode grew to {node_size} bytes (expected <= 40 bytes)"
+        );
+
+        let mut tree = test_dispatch_tree(Vec::new());
+        let root = tree.push_node();
+        let plain = tree.push_node();
+        tree.pop_node();
+        let with_context = tree.push_node();
+        tree.set_key_context(KeyContext::parse("Panel").unwrap());
+        tree.pop_node();
+        tree.pop_node();
+
+        assert!(tree.node(root).extras.is_none());
+        assert!(tree.node(plain).extras.is_none());
+        assert!(tree.node(with_context).extras.is_some());
+        assert_eq!(
+            tree.node(with_context).context(),
+            Some(&KeyContext::parse("Panel").unwrap())
+        );
+
+        tree.clear_paint_state([with_context]);
+        assert!(tree.node(with_context).extras.is_none());
     }
 }
