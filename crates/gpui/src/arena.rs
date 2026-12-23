@@ -74,13 +74,11 @@ impl Chunk {
     }
 
     fn capacity(&self) -> usize {
-        // SAFETY: `start` and `end` delimit the single allocation made in `Chunk::new`.
-        unsafe { self.end.offset_from_unsigned(self.start) }
+        self.end.addr() - self.start.addr()
     }
 
     fn used(&self) -> usize {
-        // SAFETY: `offset` starts at `start` and only advances within `start..=end`.
-        unsafe { self.offset.offset_from_unsigned(self.start) }
+        self.offset.addr() - self.start.addr()
     }
 
     fn reset(&mut self) {
