@@ -1072,6 +1072,84 @@ impl GpuiMode {
 /// sustained small usage.
 const EVENT_ARENA_CHUNK_SIZE: usize = 16 * 1024;
 
+enum EntityInvalidators {
+    One(WindowId, WindowInvalidator),
+    Many(Box<FxHashMap<WindowId, WindowInvalidator>>),
+}
+
+impl EntityInvalidators {
+    fn insert(&mut self, window_id: WindowId, invalidator: WindowInvalidator) {
+        match self {
+            Self::One(existing_id, existing_invalidator) if *existing_id == window_id => {
+                *existing_invalidator = invalidator;
+            }
+            Self::One(..) => {
+                let mut map = FxHashMap::with_capacity_and_hasher(2, Default::default());
+                map.insert(window_id, invalidator);
+                let Self::One(existing_id, existing_invalidator) =
+                    std::mem::replace(self, Self::Many(Box::new(map)))
+                else {
+                    unreachable!();
+                };
+                if let Self::Many(map) = self {
+                    map.insert(existing_id, existing_invalidator);
+                }
+            }
+            Self::Many(map) => {
+                map.insert(window_id, invalidator);
+            }
+        }
+    }
+
+    /// Returns `true` when no window invalidators remain and the outer entry should be removed.
+    #[must_use]
+    fn remove(&mut self, window_id: WindowId) -> bool {
+        match self {
+            Self::One(existing_id, _) => *existing_id == window_id,
+            Self::Many(map) => {
+                map.remove(&window_id);
+                if map.is_empty() {
+                    return true;
+                }
+                if map.len() == 1 {
+                    let remaining = map.drain().next();
+                    if let Some((remaining_id, remaining_invalidator)) = remaining {
+                        *self = Self::One(remaining_id, remaining_invalidator);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(WindowId, &WindowInvalidator)) {
+        match self {
+            Self::One(window_id, invalidator) => f(*window_id, invalidator),
+            Self::Many(map) => {
+                for (&window_id, invalidator) in map.iter() {
+                    f(window_id, invalidator);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(..) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, window_id: &WindowId) -> bool {
+        match self {
+            Self::One(existing_id, _) => existing_id == window_id,
+            Self::Many(map) => map.contains_key(window_id),
+        }
+    }
+}
+
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
@@ -1161,7 +1239,7 @@ pub struct App {
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
-    window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+    window_invalidators_by_entity: FxHashMap<EntityId, EntityInvalidators>,
     tracked_entities: FxHashMap<WindowId, TrackedEntities>,
     last_access_window: Option<WindowId>,
     current_window_by_entity: FxHashMap<EntityId, WindowId>,
@@ -1807,10 +1885,14 @@ impl App {
         }
         self.last_access_window = Some(window_id);
         for entity in changes.added {
-            self.window_invalidators_by_entity
-                .entry(entity)
-                .or_default()
-                .insert(window_id, invalidator.clone());
+            match self.window_invalidators_by_entity.entry(entity) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(EntityInvalidators::One(window_id, invalidator.clone()));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().insert(window_id, invalidator.clone());
+                }
+            }
             self.current_window_by_entity.insert(entity, window_id);
         }
         for entity in changes.removed {
@@ -1823,15 +1905,14 @@ impl App {
     }
 
     fn remove_window_invalidator(
-        invalidators: &mut FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+        invalidators: &mut FxHashMap<EntityId, EntityInvalidators>,
         entity: EntityId,
         window_id: WindowId,
     ) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = invalidators.entry(entity) {
-            entry.get_mut().remove(&window_id);
-            if entry.get().is_empty() {
-                entry.remove();
-            }
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = invalidators.entry(entity)
+            && entry.get_mut().remove(window_id)
+        {
+            entry.remove();
         }
     }
 
@@ -2717,15 +2798,12 @@ impl App {
             for (entity_id, mut entity) in dropped {
                 self.observers.remove(&entity_id);
                 self.event_listeners.remove(&entity_id);
-                for window_id in self
-                    .window_invalidators_by_entity
-                    .remove(&entity_id)
-                    .into_iter()
-                    .flat_map(FxHashMap::into_keys)
-                {
-                    if let Some(tracked) = self.tracked_entities.get_mut(&window_id) {
-                        tracked.remove(entity_id);
-                    }
+                if let Some(invalidators) = self.window_invalidators_by_entity.remove(&entity_id) {
+                    invalidators.for_each(|window_id, _| {
+                        if let Some(tracked) = self.tracked_entities.get_mut(&window_id) {
+                            tracked.remove(entity_id);
+                        }
+                    });
                 }
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
@@ -3572,18 +3650,18 @@ impl App {
         self.changes_told += 1;
         // An asset may finish loading after its view is gone. Snapshot the
         // windows still showing the entity without recreating its entry.
-        let live_invalidators: SmallVec<[WindowInvalidator; 2]> = self
-            .window_invalidators_by_entity
-            .get(&entity_id)
-            .into_iter()
-            .flatten()
-            .filter(|(window_id, _)| {
-                self.tracked_entities
-                    .get(window_id)
+        let mut live_invalidators: SmallVec<[WindowInvalidator; 2]> = SmallVec::new();
+        if let Some(invalidators) = self.window_invalidators_by_entity.get(&entity_id) {
+            invalidators.for_each(|window_id, invalidator| {
+                if self
+                    .tracked_entities
+                    .get(&window_id)
                     .is_some_and(|tracked| tracked.contains(entity_id))
-            })
-            .map(|(_, invalidator)| invalidator.clone())
-            .collect();
+                {
+                    live_invalidators.push(invalidator.clone());
+                }
+            });
+        }
 
         if live_invalidators.is_empty() {
             if self.pending_notifications.insert(entity_id) {
@@ -5776,5 +5854,89 @@ mod test {
         });
         assert_eq!(received_small.get(), Some(123));
         assert!(received_big.get());
+    }
+
+    #[gpui::test]
+    fn entity_invalidators_inline_single_window_and_collapse_back(cx: &mut TestAppContext) {
+        let entry_size = std::mem::size_of::<super::EntityInvalidators>();
+        assert!(
+            entry_size <= 16,
+            "EntityInvalidators grew to {entry_size} bytes (expected <= 16 bytes)"
+        );
+
+        struct Model;
+        struct Viewer(Entity<Model>);
+
+        impl Render for Viewer {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let _ = self.0.read(cx);
+                Empty
+            }
+        }
+
+        let model = cx.new(|_| Model);
+        let model_id = model.entity_id();
+        let first = cx.add_window({
+            let model = model.clone();
+            move |_, _| Viewer(model)
+        });
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let entry = cx.window_invalidators_by_entity.get(&model_id).unwrap();
+            assert!(
+                matches!(entry, super::EntityInvalidators::One(id, _) if *id == first.window_id())
+            );
+            assert_eq!(entry.len(), 1);
+        });
+
+        let second = cx.add_window(move |_, _| Viewer(model));
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let entry = cx.window_invalidators_by_entity.get(&model_id).unwrap();
+            assert!(matches!(entry, super::EntityInvalidators::Many(_)));
+            assert_eq!(entry.len(), 2);
+            assert!(entry.contains_key(&first.window_id()));
+            assert!(entry.contains_key(&second.window_id()));
+        });
+
+        // Removing one of two windows collapses `Many` back to `One`.
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.read(|cx| {
+            let entry = cx.window_invalidators_by_entity.get(&model_id).unwrap();
+            assert!(
+                matches!(entry, super::EntityInvalidators::One(id, _) if *id == second.window_id())
+            );
+            assert_eq!(entry.len(), 1);
+        });
+
+        second
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(!cx.read(|cx| cx.window_invalidators_by_entity.contains_key(&model_id)));
+
+        // Direct checks for same-window re-insert and non-matching remove on `One`,
+        // plus keeping `Many` when removing one of three windows.
+        let (w1, w2, w3) = (
+            super::WindowId::from(1),
+            super::WindowId::from(2),
+            super::WindowId::from(3),
+        );
+        let mut entry = super::EntityInvalidators::One(w1, super::WindowInvalidator::new(w1));
+        assert!(!entry.remove(w2));
+        entry.insert(w1, super::WindowInvalidator::new(w1));
+        assert!(matches!(entry, super::EntityInvalidators::One(id, _) if id == w1));
+        assert_eq!(entry.len(), 1);
+        entry.insert(w2, super::WindowInvalidator::new(w2));
+        entry.insert(w3, super::WindowInvalidator::new(w3));
+        assert!(!entry.remove(w2));
+        assert!(matches!(entry, super::EntityInvalidators::Many(_)));
+        assert_eq!(entry.len(), 2);
+        assert!(!entry.remove(w3));
+        assert!(matches!(entry, super::EntityInvalidators::One(id, _) if id == w1));
+        assert!(entry.remove(w1));
     }
 }
