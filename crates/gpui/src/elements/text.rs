@@ -2,10 +2,11 @@ use crate::elements::interactivity::tooltip::{
     ActiveTooltip, rebuild_visible_tooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use crate::{
-    AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
-    Size, TextAlign, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window,
+    AnyView, App, Bounds, DispatchPhase, Element, ElementId, Font, FontFallbacks, FontFeatures,
+    FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, HitboxId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, StrikethroughStyle, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, UnderlineStyle, WhiteSpace, Window,
     WrapAffinity, WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
@@ -589,7 +590,9 @@ impl Element for StyledText {
             && !overrides.is_empty()
         {
             let mut explicit = match runs {
-                Some(runs) => runs.resolve(&self.text, &text_style).into_owned(),
+                Some(runs) => runs
+                    .resolve(&self.text, || Cow::Borrowed(&text_style))
+                    .into_owned(),
                 None => vec![text_style.to_run(self.text.len())],
             };
             Self::apply_font_family_overrides(&mut explicit, overrides);
@@ -676,7 +679,11 @@ enum MeasuredRuns {
 }
 
 impl MeasuredRuns {
-    fn resolve(&self, text: &str, text_style: &TextStyle) -> Cow<'_, [TextRun]> {
+    fn resolve<'a, 'b>(
+        &'a self,
+        text: &str,
+        text_style: impl FnOnce() -> Cow<'b, TextStyle>,
+    ) -> Cow<'a, [TextRun]> {
         let highlights = match self {
             Self::Explicit(runs) => return Cow::Borrowed(runs),
             Self::Highlights(highlights) => highlights,
@@ -693,39 +700,134 @@ impl MeasuredRuns {
         if ix < text.len() {
             run_count += 1;
         }
+        let text_style = text_style();
         Cow::Owned(StyledText::compute_runs_with_capacity(
             text,
-            text_style,
+            text_style.as_ref(),
             highlights.iter().cloned(),
             run_count,
         ))
     }
 }
 
+#[derive(PartialEq)]
+struct TextMeasureExtras {
+    runs: Option<MeasuredRuns>,
+    font_features: FontFeatures,
+    font_fallbacks: Option<FontFallbacks>,
+    background_color: Option<Hsla>,
+    underline: Option<UnderlineStyle>,
+    strikethrough: Option<StrikethroughStyle>,
+    text_overflow: Option<TextOverflow>,
+    line_clamp: Option<usize>,
+}
+
 /// What a text element's size depends on, and where its measurement is stored for
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Option<MeasuredRuns>,
-    text_style: TextStyle,
+    color: Hsla,
+    font_family: SharedString,
+    font_weight: FontWeight,
+    font_style: FontStyle,
+    white_space: WhiteSpace,
     font_size: Pixels,
     line_height: Pixels,
     scale_factor: f32,
     font_generation: usize,
+    extras: Option<Box<TextMeasureExtras>>,
     element_state: TextLayout,
 }
 
 impl TextMeasure {
+    fn runs(&self) -> Option<&MeasuredRuns> {
+        self.extras.as_ref().and_then(|extras| extras.runs.as_ref())
+    }
+
+    fn text_overflow(&self) -> Option<&TextOverflow> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.text_overflow.as_ref())
+    }
+
+    fn line_clamp(&self) -> Option<usize> {
+        self.extras.as_ref().and_then(|extras| extras.line_clamp)
+    }
+
+    fn font(&self) -> Font {
+        Font {
+            family: self.font_family.clone(),
+            features: self
+                .extras
+                .as_ref()
+                .map_or_else(FontFeatures::default, |extras| extras.font_features.clone()),
+            // Empty fallback lists are normalized to `None` when building `TextMeasure`.
+            fallbacks: self
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.font_fallbacks.clone()),
+            weight: self.font_weight,
+            style: self.font_style,
+        }
+    }
+
+    fn to_run(&self, len: usize) -> TextRun {
+        TextRun {
+            len,
+            font: self.font(),
+            color: self.color,
+            background_color: self
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.background_color),
+            underline: self.extras.as_ref().and_then(|extras| extras.underline),
+            strikethrough: self.extras.as_ref().and_then(|extras| extras.strikethrough),
+        }
+    }
+
+    fn to_text_style(&self) -> TextStyle {
+        TextStyle {
+            color: self.color,
+            font_family: self.font_family.clone(),
+            font_features: self
+                .extras
+                .as_ref()
+                .map_or_else(FontFeatures::default, |extras| extras.font_features.clone()),
+            font_fallbacks: self
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.font_fallbacks.clone()),
+            font_size: self.font_size.into(),
+            line_height: self.line_height.into(),
+            font_weight: self.font_weight,
+            font_style: self.font_style,
+            background_color: self
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.background_color),
+            underline: self.extras.as_ref().and_then(|extras| extras.underline),
+            strikethrough: self.extras.as_ref().and_then(|extras| extras.strikethrough),
+            white_space: self.white_space,
+            text_overflow: self.text_overflow().cloned(),
+            text_align: TextAlign::default(),
+            line_clamp: self.line_clamp(),
+        }
+    }
+
     /// Takes over the lines `previous` measured, so a text element that hasn't changed
     /// since the last frame can paint without being measured again.
     fn reuse_measurement(&mut self, previous: &mut TextMeasure) -> bool {
         if self.text != previous.text
+            || self.color != previous.color
+            || self.font_family != previous.font_family
+            || self.font_weight != previous.font_weight
+            || self.font_style != previous.font_style
+            || self.white_space != previous.white_space
             || self.font_size != previous.font_size
             || self.line_height != previous.line_height
             || self.scale_factor != previous.scale_factor
             || self.font_generation != previous.font_generation
-            || self.runs != previous.runs
-            || self.text_style != previous.text_style
+            || self.extras != previous.extras
         {
             return false;
         }
@@ -766,13 +868,14 @@ impl TextMeasure {
     ) -> LeafMeasurement {
         let Self {
             text: source,
-            runs,
-            text_style,
             font_size,
             line_height,
             element_state,
             ..
         } = self;
+        let runs = self.runs();
+        let text_overflow = self.text_overflow();
+        let line_clamp = self.line_clamp();
         let text = source;
         let font_size = *font_size;
         let line_height = *line_height;
@@ -781,16 +884,16 @@ impl TextMeasure {
             crate::AvailableSpace::MinContent | crate::AvailableSpace::MaxContent => None,
         };
         let width = known_dimensions.width.or(available_width);
-        let wrap_width = match text_style.white_space {
+        let wrap_width = match self.white_space {
             WhiteSpace::Normal => width,
             WhiteSpace::Nowrap => None,
         };
 
         // With nowrap, only a hard break can hide a row. Detect that cut even
         // during intrinsic measurements, when there is no width constraint.
-        let hard_line_end = if text_style.white_space == WhiteSpace::Nowrap
-            && matches!(text_style.text_overflow, Some(TextOverflow::Truncate(_)))
-            && let Some(max_lines) = text_style.line_clamp
+        let hard_line_end = if self.white_space == WhiteSpace::Nowrap
+            && matches!(text_overflow, Some(TextOverflow::Truncate(_)))
+            && let Some(max_lines) = line_clamp
             && max_lines > 0
         {
             text.match_indices('\n')
@@ -801,8 +904,8 @@ impl TextMeasure {
         };
 
         let (truncate_width, truncation_affix, truncate_from) =
-            if let Some(text_overflow) = text_style.text_overflow.as_ref() {
-                let width = match (known_dimensions.width, text_style.line_clamp, text_overflow) {
+            if let Some(text_overflow) = text_overflow {
+                let width = match (known_dimensions.width, line_clamp, text_overflow) {
                     // Middle truncation uses the combined width of the visible rows.
                     (None, Some(rows), TextOverflow::TruncateMiddle(_))
                         if text.split('\n').nth(rows).is_some() =>
@@ -834,16 +937,16 @@ impl TextMeasure {
 
         let default_run;
         let resolved_runs;
-        let runs: &[TextRun] = if text_style.line_clamp == Some(0) {
+        let runs: &[TextRun] = if line_clamp == Some(0) {
             &[]
         } else {
             match runs {
                 Some(runs) => {
-                    resolved_runs = runs.resolve(text, text_style);
+                    resolved_runs = runs.resolve(text, || Cow::Owned(self.to_text_style()));
                     &resolved_runs
                 }
                 None => {
-                    default_run = [text_style.to_run(text.len())];
+                    default_run = [self.to_run(text.len())];
                     &default_run
                 }
             }
@@ -851,20 +954,18 @@ impl TextMeasure {
 
         // Hard breaks past the clamp hide text whatever the width is, so text measured without
         // one needs room for the affix too. Use the rows as they are if they fit once shaped.
-        let rows_before_hidden_breaks = match (text_style.white_space, &text_style.text_overflow) {
+        let rows_before_hidden_breaks = match (self.white_space, text_overflow) {
             (
                 WhiteSpace::Normal,
                 Some(TextOverflow::Truncate(_) | TextOverflow::TruncateStart(_)),
-            ) => text_style
-                .line_clamp
-                .filter(|&rows| rows > 0 && text.split('\n').nth(rows).is_some()),
+            ) => line_clamp.filter(|&rows| rows > 0 && text.split('\n').nth(rows).is_some()),
             (WhiteSpace::Normal, Some(TextOverflow::TruncateMiddle(_)) | None)
             | (WhiteSpace::Nowrap, _) => None,
         };
         let whole_rows = rows_before_hidden_breaks
             .map(|max_lines| {
                 cx.text_system()
-                    .line_wrapper(text_style.font(), font_size)
+                    .line_wrapper(self.font(), font_size)
                     .truncate_wrapped_line_with_cuts(
                         text.clone(),
                         Pixels::MAX,
@@ -883,7 +984,7 @@ impl TextMeasure {
                             font_size,
                             runs,
                             Some(wrap_width),
-                            text_style.line_clamp,
+                            line_clamp,
                         )
                         .log_err()
                         .is_some_and(|lines| {
@@ -897,20 +998,18 @@ impl TextMeasure {
         // fit under the clamp keep their own rows, as without a clamp.
         let cuts_each_hard_line = truncate_from == TruncateFrom::Middle
             && text.contains('\n')
-            && text_style
-                .line_clamp
-                .is_some_and(|max_lines| text.split('\n').nth(max_lines).is_none());
+            && line_clamp.is_some_and(|max_lines| text.split('\n').nth(max_lines).is_none());
 
         let mut first_affix_len = truncation_affix.len();
-        let (text, runs, cuts) = if text_style.line_clamp == Some(0) {
+        let (text, runs, cuts) = if line_clamp == Some(0) {
             (
                 SharedString::default(),
                 Cow::Borrowed(&[][..]),
                 SmallVec::new(),
             )
-        } else if text_style.white_space == WhiteSpace::Nowrap
+        } else if self.white_space == WhiteSpace::Nowrap
             && truncate_from == TruncateFrom::Start
-            && let Some(max_lines) = text_style.line_clamp
+            && let Some(max_lines) = line_clamp
             && let Some((last_hidden_break, _)) = text.rmatch_indices('\n').nth(max_lines - 1)
         {
             // Shape the first visible row with its affix so kerning counts toward the fit.
@@ -930,7 +1029,7 @@ impl TextMeasure {
                 .unwrap_or_default();
             let (shown, runs, mut cuts) = cx
                 .text_system()
-                .line_wrapper(text_style.font(), font_size)
+                .line_wrapper(self.font(), font_size)
                 .truncate_hard_lines(
                     &visible,
                     &lines,
@@ -955,7 +1054,7 @@ impl TextMeasure {
             }
             (shown, Cow::Owned(runs.into_owned()), cuts)
         } else if let Some(hard_line_end) = hard_line_end {
-            let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            let mut line_wrapper = cx.text_system().line_wrapper(self.font(), font_size);
             // As with wrapped text, blank lines past the clamp are dropped without an
             // affix, unless the last visible row overflows.
             let hides_text = !text[hard_line_end..].trim().is_empty();
@@ -1021,7 +1120,7 @@ impl TextMeasure {
         } else if let Some(whole_rows) = whole_rows {
             whole_rows
         } else if truncate_width.is_some()
-            && let Some(max_lines) = text_style.line_clamp
+            && let Some(max_lines) = line_clamp
             && let Some(wrap_width) = wrap_width
             && let Some(lines) = window
                 .text_system()
@@ -1046,8 +1145,8 @@ impl TextMeasure {
         } else if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
-            let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
-            if let Some(max_lines) = text_style.line_clamp
+            let mut line_wrapper = cx.text_system().line_wrapper(self.font(), font_size);
+            if let Some(max_lines) = line_clamp
                 && let Some(wrap_width) = wrap_width
                 && !cuts_each_hard_line
             {
@@ -1060,9 +1159,7 @@ impl TextMeasure {
                     truncate_from,
                 )
             } else if text.contains('\n')
-                && text_style
-                    .line_clamp
-                    .is_none_or(|max_lines| text.split('\n').nth(max_lines).is_none())
+                && line_clamp.is_none_or(|max_lines| text.split('\n').nth(max_lines).is_none())
                 && let Some(lines) = window
                     .text_system()
                     .shape_text(text.clone(), font_size, runs, None, None)
@@ -1137,11 +1234,8 @@ impl TextMeasure {
         let lines = window
             .text_system()
             .shape_text(
-                text,
-                font_size,
-                &runs,
-                wrap_width,            // Wrap if we know the width.
-                text_style.line_clamp, // Limit the number of lines if line_clamp is set.
+                text, font_size, &runs, wrap_width, // Wrap if we know the width.
+                line_clamp, // Limit the number of lines if line_clamp is set.
             )
             .log_err()
             .unwrap_or_default();
@@ -1260,14 +1354,42 @@ impl TextLayout {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
 
+        let font_fallbacks = text_style
+            .font_fallbacks
+            .filter(|fallbacks| !fallbacks.fallback_list().is_empty());
+        let has_extras = runs.is_some()
+            || !text_style.font_features.tag_value_list().is_empty()
+            || font_fallbacks.is_some()
+            || text_style.background_color.is_some()
+            || text_style.underline.is_some()
+            || text_style.strikethrough.is_some()
+            || text_style.text_overflow.is_some()
+            || text_style.line_clamp.is_some();
+        let extras = has_extras.then(|| {
+            Box::new(TextMeasureExtras {
+                runs,
+                font_features: text_style.font_features,
+                font_fallbacks,
+                background_color: text_style.background_color,
+                underline: text_style.underline,
+                strikethrough: text_style.strikethrough,
+                text_overflow: text_style.text_overflow,
+                line_clamp: text_style.line_clamp,
+            })
+        });
+
         TextMeasure {
             text,
-            runs,
-            text_style,
+            color: text_style.color,
+            font_family: text_style.font_family,
+            font_weight: text_style.font_weight,
+            font_style: text_style.font_style,
+            white_space: text_style.white_space,
             font_size,
             line_height,
             scale_factor: window.scale_factor(),
             font_generation: window.text_system().font_generation(),
+            extras,
             element_state: self.clone(),
         }
     }
@@ -4176,7 +4298,7 @@ mod tests {
             let text = SharedString::from("hello");
             let base_layout = TextLayout::default();
             let mut base = base_layout.measurement(text.clone(), None, window);
-            assert!(base.runs.is_none());
+            assert!(base.runs().is_none());
             base.measure(Size::default(), space, true, window, cx);
             assert_eq!(
                 base_layout.0.borrow().as_ref().unwrap().lines[0].decoration_runs[0].color,
@@ -4350,5 +4472,101 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(*observed.borrow(), Some((true, false)));
+    }
+
+    #[gpui::test]
+    fn text_measure_boxes_cold_fields_lazily(cx: &mut TestAppContext) {
+        let measure_size = std::mem::size_of::<super::TextMeasure>();
+        assert!(
+            measure_size <= 112,
+            "TextMeasure grew to {measure_size} bytes (expected <= 112 bytes)"
+        );
+
+        let window = cx.add_empty_window();
+        window.update(|window, _| {
+            let text: SharedString = "hello".into();
+            let base = TextLayout::default().measurement_with_style(
+                text.clone(),
+                None,
+                TextStyle::default(),
+                window,
+            );
+            assert!(base.extras.is_none());
+
+            let empty_fallbacks = TextLayout::default().measurement_with_style(
+                text.clone(),
+                None,
+                TextStyle {
+                    font_fallbacks: Some(crate::FontFallbacks::from_fonts(Vec::new())),
+                    ..TextStyle::default()
+                },
+                window,
+            );
+            assert!(empty_fallbacks.extras.is_none());
+
+            let mut aligned = TextLayout::default().measurement_with_style(
+                text.clone(),
+                None,
+                TextStyle {
+                    text_align: crate::TextAlign::Right,
+                    font_fallbacks: Some(crate::FontFallbacks::from_fonts(Vec::new())),
+                    ..TextStyle::default()
+                },
+                window,
+            );
+            assert!(aligned.extras.is_none());
+
+            let mut with_state = base;
+            with_state
+                .element_state
+                .0
+                .borrow_mut()
+                .replace(super::TextLayoutInner {
+                    len: text.len(),
+                    lines: SmallVec::new(),
+                    line_height: with_state.line_height,
+                    wrap_width: None,
+                    truncate_width: None,
+                    elisions: None,
+                    size: Some(Size::default()),
+                    placement: None,
+                });
+            assert!(aligned.reuse_measurement(&mut with_state));
+
+            let mut clamped = TextLayout::default().measurement_with_style(
+                text.clone(),
+                None,
+                TextStyle {
+                    line_clamp: Some(2),
+                    ..TextStyle::default()
+                },
+                window,
+            );
+            assert!(clamped.extras.is_some());
+            assert!(!clamped.reuse_measurement(&mut aligned));
+
+            let mut underlined = TextLayout::default().measurement_with_style(
+                text.clone(),
+                None,
+                TextStyle {
+                    underline: Some(crate::UnderlineStyle::default()),
+                    ..TextStyle::default()
+                },
+                window,
+            );
+            assert!(underlined.extras.is_some());
+            assert!(!underlined.reuse_measurement(&mut clamped));
+
+            let highlighted = TextLayout::default().measurement_with_style(
+                text,
+                Some(super::MeasuredRuns::Highlights(vec![(
+                    0..5,
+                    HighlightStyle::default(),
+                )])),
+                TextStyle::default(),
+                window,
+            );
+            assert!(highlighted.extras.is_some());
+        });
     }
 }
