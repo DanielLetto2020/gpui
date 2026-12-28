@@ -79,9 +79,7 @@ use windows::{
 
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
-use crate::directx_devices::{
-    DirectXDevices, is_software_adapter, max_texture_dimension, try_to_recover_from_device_lost,
-};
+use crate::directx_devices::{DirectXDevices, is_software_adapter, max_texture_dimension};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -750,10 +748,8 @@ impl D3D11Renderer {
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
-                .context("D3D11Renderer handling device lost")
-        })
+        self.handle_device_lost_impl(directx_devices)
+            .context("D3D11Renderer handling device lost")
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -1495,9 +1491,19 @@ impl D3D11Renderer {
         }
         self.effects.release_transient();
         if let Some(devices) = &self.devices {
-            // SAFETY: The immediate context is alive. Unbind the views and flush
-            // their deferred destruction even when no window presents.
-            unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+            self.pipelines.shrink_buffers(&devices.device)?;
+            let unbound = [None, None, None];
+            // SAFETY: The immediate context is alive. Unbind the views and SRV slots
+            // so replaced buffers and render targets flush immediately even when no window presents.
+            unsafe {
+                devices.device_context.OMSetRenderTargets(None, None);
+                devices
+                    .device_context
+                    .VSSetShaderResources(1, Some(&unbound));
+                devices
+                    .device_context
+                    .PSSetShaderResources(1, Some(&unbound));
+            }
             self.resources.take();
             // SAFETY: The context remains alive after releasing the window buffers.
             unsafe { devices.device_context.Flush() };
@@ -1771,6 +1777,31 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn pipeline_buffer_capacities(&self) -> [usize; 9] {
+        [
+            self.pipelines.shadow_pipeline.instances.capacity,
+            self.pipelines.quad_pipeline.instances.capacity,
+            self.pipelines.path_tile_pipeline.instances.capacity,
+            self.pipelines.path_curves.capacity,
+            self.pipelines.path_paints.capacity,
+            self.pipelines.underline_pipeline.instances.capacity,
+            self.pipelines.mono_sprites.instances.capacity,
+            self.pipelines.subpixel_sprites.instances.capacity,
+            self.pipelines.poly_sprites.instances.capacity,
+        ]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grow_quad_buffer_for_test(&mut self, len: usize) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines
+            .quad_pipeline
+            .instances
+            .prepare_capacity(&devices.device, len)?;
+        Ok(())
+    }
+
     /// Returns the specifications of the GPU used by this renderer.
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1964,6 +1995,26 @@ impl DirectXRenderPipelines {
             poly_sprites,
         })
     }
+
+    fn shrink_buffers(&mut self, device: &ID3D11Device) -> Result<bool> {
+        let mut shrunk = false;
+        shrunk |= self.shadow_pipeline.instances.shrink_to_initial(device)?;
+        shrunk |= self.quad_pipeline.instances.shrink_to_initial(device)?;
+        shrunk |= self
+            .path_tile_pipeline
+            .instances
+            .shrink_to_initial(device)?;
+        shrunk |= self.path_curves.shrink_to_initial(device)?;
+        shrunk |= self.path_paints.shrink_to_initial(device)?;
+        shrunk |= self
+            .underline_pipeline
+            .instances
+            .shrink_to_initial(device)?;
+        shrunk |= self.mono_sprites.instances.shrink_to_initial(device)?;
+        shrunk |= self.subpixel_sprites.instances.shrink_to_initial(device)?;
+        shrunk |= self.poly_sprites.instances.shrink_to_initial(device)?;
+        Ok(shrunk)
+    }
 }
 
 impl DirectComposition {
@@ -2054,6 +2105,7 @@ struct BatchParams {
 struct StructuredBuffer<T> {
     label: &'static str,
     buffer: ID3D11Buffer,
+    initial_capacity: usize,
     capacity: usize,
     retention: InstanceBufferRetention,
     view: Option<ID3D11ShaderResourceView>,
@@ -2069,11 +2121,21 @@ impl<T> StructuredBuffer<T> {
         Ok(StructuredBuffer {
             label,
             buffer,
+            initial_capacity,
             capacity: initial_capacity,
             retention: InstanceBufferRetention::new(initial_capacity as u64, max_capacity as u64),
             view,
             _marker: std::marker::PhantomData,
         })
+    }
+
+    fn shrink_to_initial(&mut self, device: &ID3D11Device) -> Result<bool> {
+        if self.capacity <= self.initial_capacity {
+            return Ok(false);
+        }
+        self.retention.reset();
+        self.reallocate(device, self.initial_capacity)?;
+        Ok(true)
     }
 
     fn write(

@@ -1552,7 +1552,7 @@ impl WindowsPlatformInner {
         closing.push(destruction);
     }
 
-    fn pump_paint_and_input(&self) {
+    fn pump_paint_and_input(&self) -> bool {
         let mut msg = MSG::default();
         // SAFETY: PeekMessageW writes a message from this UI thread's queue.
         let peek = |msg: &mut MSG, kind| unsafe {
@@ -1561,10 +1561,20 @@ impl WindowsPlatformInner {
         // Posted wakes take priority over paint messages. Give one paint a turn
         // before draining input and returning to the main loop.
         if peek(&mut msg, PM_QS_PAINT) {
+            if msg.message == WM_QUIT {
+                // SAFETY: Re-post WM_QUIT so the main message loop exits with the same status.
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                return false;
+            }
             self.dispatch_message(&msg);
         }
         let mut last_message = 0;
         while peek(&mut msg, PM_QS_INPUT) {
+            if msg.message == WM_QUIT {
+                // SAFETY: Re-post WM_QUIT so the main message loop exits with the same status.
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                return false;
+            }
             self.dispatch_message(&msg);
             // Windows merges waiting moves, so a second one in a row has only
             // just arrived. A fast mouse could keep this loop going for good.
@@ -1573,6 +1583,7 @@ impl WindowsPlatformInner {
             }
             last_message = msg.message;
         }
+        true
     }
 
     pub(crate) fn drain_during_resize(&self) {
@@ -2338,6 +2349,7 @@ mod tests {
             yielded = true;
             enqueue();
             assert!(take_wake().is_none());
+            true
         });
         assert!(yielded);
         assert_eq!(completed.get(), 2);
@@ -2365,6 +2377,47 @@ mod tests {
         }
         assert_eq!(completed.get(), 6);
         Ok(())
+    }
+
+    #[test]
+    fn pump_paint_and_input_preserves_wm_quit_and_skips_repost() -> anyhow::Result<()> {
+        std::thread::spawn(|| -> anyhow::Result<()> {
+            use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD as WAKE;
+            use std::time::Duration;
+            use windows::Win32::{
+                Foundation::WPARAM,
+                UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, WM_QUIT},
+            };
+
+            let platform = super::WindowsPlatform::new(true)?;
+            let queue = &platform.inner.foreground;
+            // SAFETY: Post a quit message to this dedicated test thread's queue.
+            unsafe { PostQuitMessage(42) };
+
+            let mut kept_pumping = true;
+            queue.handle_wake(Duration::ZERO, || {
+                kept_pumping = platform.inner.pump_paint_and_input();
+                kept_pumping
+            });
+            assert!(!kept_pumping);
+
+            let mut msg = MSG::default();
+            // SAFETY: Inspect only this thread's live platform window wake slot.
+            let reposted = unsafe {
+                PeekMessageW(&mut msg, Some(platform.handle), WAKE, WAKE, PM_REMOVE).as_bool()
+            };
+            assert!(!reposted);
+
+            // SAFETY: Retrieve the preserved WM_QUIT from this test thread's queue.
+            let got =
+                unsafe { PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() };
+            assert!(got);
+            assert_eq!(msg.message, WM_QUIT);
+            assert_eq!(msg.wParam, WPARAM(42));
+            Ok(())
+        })
+        .join()
+        .expect("worker thread panicked")
     }
 
     #[test]

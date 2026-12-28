@@ -624,6 +624,7 @@ impl WindowsWindowInner {
 
     fn unregister(&self) {
         self.state.pending_external_drag.take();
+        self.state.drop_effect.set(DROPEFFECT_NONE);
         self.resources.registry.remove(self.hwnd);
         self.state.buffer_release.take();
     }
@@ -2226,8 +2227,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                             let mut events = events.await;
                             operation.finish(has_delivered(&events));
                             // The next drag may be over the window already.
-                            while effect.get() != DROPEFFECT_NONE {
+                            while !window.destroyed.get() && effect.get() != DROPEFFECT_NONE {
                                 executor.timer(LATE_FILES_INTERVAL).await;
+                            }
+                            if window.destroyed.get() {
+                                return;
                             }
                             if !is_enabled(&window) {
                                 events = vec![FileDropEvent::Exited];

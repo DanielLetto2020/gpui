@@ -65,14 +65,14 @@ impl ForegroundQueue {
 
     /// Handle one posted wake. Pump native events before reposting so another
     /// wake cannot take priority over the paint and input messages we yielded to.
-    pub(crate) fn handle_wake(&self, budget: Duration, pump_events: impl FnOnce()) {
+    pub(crate) fn handle_wake(&self, budget: Duration, pump_events: impl FnOnce() -> bool) {
         self.handle_wake_with_idle_hook(budget, pump_events, || {});
     }
 
     pub(crate) fn handle_wake_with_idle_hook(
         &self,
         budget: Duration,
-        pump_events: impl FnOnce(),
+        pump_events: impl FnOnce() -> bool,
         after_empty_pop: impl FnOnce(),
     ) {
         let start = Instant::now();
@@ -90,7 +90,10 @@ impl ForegroundQueue {
         }
 
         log::debug!("foreground task timeout reached");
-        pump_events();
+        if !pump_events() {
+            self.dispatcher.main_sender.clear_wake();
+            return;
+        }
         if self.dispatcher.post_wake().is_err() {
             self.dispatcher.main_sender.clear_wake();
         }

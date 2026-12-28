@@ -93,3 +93,29 @@ fn a_minimized_warp_window_stays_bufferless_during_device_recovery() -> Result<(
     assert_eq!(image.pixels()[0], [255; 4]);
     Ok(())
 }
+
+#[test]
+fn release_window_buffers_shrinks_grown_pipeline_buffers() -> Result<()> {
+    fn warp_devices() -> Result<DirectXDevices> {
+        let dxgi_factory = get_dxgi_factory(false)?;
+        // SAFETY: The live factory returns the software adapter without changing system GPU state.
+        let adapter = unsafe { dxgi_factory.EnumWarpAdapter()? };
+        let mut context = None;
+        let device = get_device(&adapter, Some(&mut context), None, false)?;
+        Ok(DirectXDevices {
+            adapter,
+            dxgi_factory,
+            device,
+            device_context: context.context("WARP device has no immediate context")?,
+        })
+    }
+
+    let window = TestWindow::new()?;
+    let mut renderer = window.renderer(&warp_devices()?)?;
+    let initial = renderer.pipeline_buffer_capacities();
+    renderer.grow_quad_buffer_for_test(4096)?;
+    assert!(renderer.pipeline_buffer_capacities()[1] >= 4096);
+    renderer.release_window_buffers()?;
+    assert_eq!(renderer.pipeline_buffer_capacities(), initial);
+    Ok(())
+}

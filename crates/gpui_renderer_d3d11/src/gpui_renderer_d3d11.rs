@@ -23,6 +23,8 @@ pub use headless::D3D11HeadlessRenderer;
 
 /// How long a window waits for another recovery if the last one didn't help it.
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Upper bound for exponential backoff when repeated recoveries do not help.
+const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
@@ -123,6 +125,7 @@ impl D3D11Session {
 struct DeviceMonitor {
     session: D3D11Session,
     retry_at: Option<Instant>,
+    retry_delay: Duration,
 }
 
 impl DeviceMonitor {
@@ -130,6 +133,7 @@ impl DeviceMonitor {
         Self {
             session,
             retry_at: None,
+            retry_delay: RETRY_INTERVAL,
         }
     }
 
@@ -158,7 +162,13 @@ impl DeviceMonitor {
             on_recovered(&self.session);
         }
         let still_requested = self.session.invalidate_devices.load(Ordering::Acquire);
-        self.retry_at = still_requested.then(|| now() + RETRY_INTERVAL);
+        if still_requested {
+            self.retry_at = Some(now() + self.retry_delay);
+            self.retry_delay = self.retry_delay.saturating_mul(2).min(MAX_RETRY_INTERVAL);
+        } else {
+            self.retry_at = None;
+            self.retry_delay = RETRY_INTERVAL;
+        }
         result
     }
 }
@@ -212,6 +222,24 @@ mod tests {
         let now = Instant::now();
         let mut monitor = DeviceMonitor::new(D3D11Session::new(true)?);
         monitor.recover(DirectXDevices::new, |_| {}, || now)?;
+        request_devices(&monitor.session);
+        assert!(monitor.needs_new_devices(now));
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_failed_recoveries_back_off_and_reset_after_success() -> Result<()> {
+        let mut now = Instant::now();
+        let mut monitor = DeviceMonitor::new(D3D11Session::new(true)?);
+        for expected in [5, 10, 20, 40, 60, 60] {
+            monitor.recover(DirectXDevices::new, request_devices, || now)?;
+            let step = Duration::from_secs(expected);
+            assert!(!monitor.needs_new_devices(now + step - Duration::from_millis(1)));
+            assert!(monitor.needs_new_devices(now + step));
+            now += step;
+        }
+        monitor.recover(DirectXDevices::new, |_| {}, || now)?;
+        assert_eq!(monitor.retry_delay, RETRY_INTERVAL);
         request_devices(&monitor.session);
         assert!(monitor.needs_new_devices(now));
         Ok(())
