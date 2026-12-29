@@ -747,6 +747,11 @@ fn find_opening_tag(xml: &str, start: usize, tag_name: &str) -> Option<(usize, u
             pos = tag_start + 2 + end + 2;
             continue;
         }
+        if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+            let end = after_cdata.find("]]>")?;
+            pos = tag_start + 9 + end + 3;
+            continue;
+        }
         let after_lt = &rest[1..];
         if let Some(after_name) = after_lt.strip_prefix(tag_name)
             && after_name
@@ -778,6 +783,11 @@ fn find_closing_tag(xml: &str, start: usize, tag_name: &str) -> Option<(usize, u
         if let Some(after_pi) = rest.strip_prefix("<?") {
             let end = after_pi.find("?>")?;
             pos = tag_start + 2 + end + 2;
+            continue;
+        }
+        if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+            let end = after_cdata.find("]]>")?;
+            pos = tag_start + 9 + end + 3;
             continue;
         }
         if let Some(after_slash) = rest.strip_prefix("</") {
@@ -1362,5 +1372,119 @@ mod tests {
         assert_eq!(unescape_xml_attr("&#+65;"), "&#+65;");
         assert_eq!(unescape_xml_attr("&#x+41;"), "&#x+41;");
         assert_eq!(unescape_xml_attr("&#X41;"), "&#X41;");
+    }
+
+    #[test]
+    fn skips_cdata_sections_when_scanning_tags() {
+        let dir = TestDir::new("cdata");
+        let xbel = dir.path().join("recently-used.xbel");
+
+        let with_fake_xbel_close = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0"
+      xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks"
+      xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+  <title><![CDATA[a > </xbel>]]></title>
+  <bookmark href="file:///home/alice/existing.txt" added="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" visited="2026-01-01T00:00:00Z"/>
+</xbel>
+"#;
+        fs::write(&xbel, with_fake_xbel_close).unwrap();
+        record_in(
+            Path::new("/home/alice/new.txt"),
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+            &xbel,
+        )
+        .unwrap();
+        let contents = fs::read_to_string(&xbel).unwrap();
+        assert!(contents.contains("<title><![CDATA[a > </xbel>]]></title>"));
+        let new_bm = contents
+            .find("href=\"file:///home/alice/new.txt\"")
+            .unwrap();
+        let real_xbel_close = contents.rfind("</xbel>").unwrap();
+        let title_close = contents.find("</title>").unwrap();
+        assert!(new_bm > title_close);
+        assert!(new_bm < real_xbel_close);
+
+        let with_fake_bookmark_close = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0"
+      xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks"
+      xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+  <bookmark href="file:///home/alice/doc.txt" added="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" visited="2026-01-01T00:00:00Z">
+    <title><![CDATA[a > </bookmark>]]></title>
+  </bookmark>
+</xbel>
+"#;
+        fs::write(&xbel, with_fake_bookmark_close).unwrap();
+        record_in(
+            Path::new("/home/alice/doc.txt"),
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+            &xbel,
+        )
+        .unwrap();
+        let contents = fs::read_to_string(&xbel).unwrap();
+        assert!(contents.contains("<title><![CDATA[a > </bookmark>]]></title>"));
+        assert!(contents.contains("<bookmark:application name=\"Telegram\""));
+        let app_pos = contents
+            .find("<bookmark:application name=\"Telegram\"")
+            .unwrap();
+        let title_close = contents.find("</title>").unwrap();
+        let real_bm_close = contents.rfind("</bookmark>").unwrap();
+        assert!(app_pos > title_close);
+        assert!(app_pos < real_bm_close);
+
+        let with_quote_in_cdata = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0"
+      xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks"
+      xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+  <title><![CDATA[it's fine]]></title>
+</xbel>
+"#;
+        fs::write(&xbel, with_quote_in_cdata).unwrap();
+        record_in(
+            Path::new("/home/alice/quoted.txt"),
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+            &xbel,
+        )
+        .unwrap();
+        let contents = fs::read_to_string(&xbel).unwrap();
+        assert!(contents.contains("<title><![CDATA[it's fine]]></title>"));
+        assert!(contents.contains("href=\"file:///home/alice/quoted.txt\""));
+
+        let fake_open_in_cdata =
+            r#"<![CDATA[a > <bookmark href="file:///fake"/>]]><bookmark href="file:///real"/>"#;
+        let (start, end) = find_opening_tag(fake_open_in_cdata, 0, "bookmark").unwrap();
+        assert_eq!(
+            &fake_open_in_cdata[start..end],
+            r#"<bookmark href="file:///real"/>"#
+        );
+    }
+
+    #[test]
+    fn rejects_unclosed_cdata_without_clobbering() {
+        let dir = TestDir::new("unclosed-cdata");
+        let xbel = dir.path().join("recently-used.xbel");
+        let broken = "<xbel version=\"1.0\"><title><![CDATA[unterminated</title></xbel>";
+        fs::write(&xbel, broken).unwrap();
+        assert!(
+            record_in(
+                Path::new("/tmp/b.txt"),
+                "App",
+                "app %u",
+                "2026-12-29T00:00:00Z",
+                &xbel,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&xbel).unwrap(), broken);
+        assert_eq!(
+            find_opening_tag("<![CDATA[<bookmark href=\"file:///a\"/>", 0, "bookmark"),
+            None
+        );
+        assert_eq!(find_closing_tag("<![CDATA[</xbel>", 0, "xbel"), None);
     }
 }
