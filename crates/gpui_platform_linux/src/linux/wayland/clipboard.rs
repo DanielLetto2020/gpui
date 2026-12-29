@@ -176,12 +176,29 @@ impl<T: ReceiveData> DataOffer<T> {
         }
         // Retry a bad encoding, never a stalled transfer. The source may
         // advertise the same type repeatedly, so probe each at most once.
-        let better = ["text/plain;charset=utf-8", "UTF8_STRING"]
+        let mut seen = gpui_util::collections::FxHashSet::default();
+        seen.insert(mime_type.as_str());
+        let candidates = PREFERRED_TEXT_MIME_TYPES
             .into_iter()
-            .find(|other| *other != mime_type && self.has_mime_type(other))
-            .and_then(|other| self.read_bytes(connection, other))
-            .filter(|other| std::str::from_utf8(other).is_ok());
-        Some(better.unwrap_or(bytes))
+            .filter(|other| self.has_mime_type(other))
+            .chain(
+                self.mime_types
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|other| is_utf8_plain_text(other)),
+            );
+        for other in candidates {
+            if !seen.insert(other) {
+                continue;
+            }
+            let Some(other_bytes) = self.read_bytes(connection, other) else {
+                break;
+            };
+            if std::str::from_utf8(&other_bytes).is_ok() {
+                return Some(other_bytes);
+            }
+        }
+        Some(bytes)
     }
 
     fn read_image(
