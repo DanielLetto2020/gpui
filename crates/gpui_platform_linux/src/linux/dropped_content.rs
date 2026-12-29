@@ -201,31 +201,98 @@ fn content_kinds<T>(content: &[(T, ContentFormat)]) -> ExternalContentKinds {
     }
 }
 
-/// The name of a file whose bytes are offered as `type_name`. The type has it as a quoted parameter,
-/// unless the source gives it elsewhere as `file_name`.
+/// The name of a file whose bytes are offered as `type_name`. The type may carry it as an
+/// RFC 2045 `name` parameter, unless the source gives it elsewhere as `file_name`.
 fn offered_file_name(type_name: &str, file_name: Option<&str>) -> Option<String> {
-    let parameter = type_name.strip_prefix(OCTET_STREAM)?;
-    let Some(name) = parameter.strip_prefix(";name=") else {
-        let file_name = file_name.filter(|_| parameter.is_empty());
-        return file_name.map(str::to_owned);
-    };
-    let Some(quoted) = name
-        .strip_prefix('"')
-        .and_then(|name| name.strip_suffix('"'))
-    else {
-        return Some(name.to_owned());
-    };
-    let mut name = String::new();
-    let mut characters = quoted.chars();
-    while let Some(character) = characters.next() {
-        let is_escape = character == '\\';
-        name.extend(if is_escape {
-            characters.next()
-        } else {
-            Some(character)
-        });
+    const OWS: [char; 2] = [' ', '\t'];
+
+    let (media_type, mut rest) = type_name.split_once(';').unwrap_or((type_name, ""));
+    if !media_type
+        .trim_matches(OWS)
+        .eq_ignore_ascii_case(OCTET_STREAM)
+    {
+        return None;
     }
-    Some(name)
+
+    let mut offered_name = None;
+    loop {
+        rest = rest.trim_start_matches(OWS);
+        if rest.is_empty() {
+            return offered_name.or_else(|| file_name.map(str::to_owned));
+        }
+        if let Some(after_semicolon) = rest.strip_prefix(';') {
+            rest = after_semicolon;
+            continue;
+        }
+
+        let eq_index = rest.find(['=', ';'])?;
+        if rest.as_bytes()[eq_index] != b'=' {
+            return None;
+        }
+        let param_name = rest[..eq_index].trim_end_matches(OWS);
+        if !is_mime_token(param_name) {
+            return None;
+        }
+        rest = rest[eq_index + 1..].trim_start_matches(OWS);
+
+        let value = if let Some(after_quote) = rest.strip_prefix('"') {
+            let (raw_value, after_closing_quote) = parse_quoted_string(after_quote)?;
+            rest = after_closing_quote.trim_start_matches(OWS);
+            if !rest.is_empty() {
+                rest = rest.strip_prefix(';')?;
+            }
+            unescape_quoted_string(raw_value)?
+        } else {
+            let (raw_value, next_rest) = rest.split_once(';').unwrap_or((rest, ""));
+            rest = next_rest;
+            let value = raw_value.trim_end_matches(OWS);
+            if !is_mime_token(value) {
+                return None;
+            }
+            value.to_owned()
+        };
+
+        if param_name.eq_ignore_ascii_case("name") {
+            if value.is_empty() || offered_name.is_some() {
+                return None;
+            }
+            offered_name = Some(value);
+        }
+    }
+}
+
+fn is_mime_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&byte))
+}
+
+fn parse_quoted_string(input: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some((&input[..index], &input[index + 1..]));
+        }
+    }
+    None
+}
+
+fn unescape_quoted_string(raw: &str) -> Option<String> {
+    let mut unescaped = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            unescaped.push(chars.next()?);
+        } else {
+            unescaped.push(ch);
+        }
+    }
+    Some(unescaped)
 }
 
 /// A file that the source has not on disk, or not where the window can read it.
@@ -405,5 +472,95 @@ mod tests {
         assert_eq!(text(&["text/plain"], b"a\xff"), entry("a\u{fffd}"));
         assert_eq!(text(&["text/plain"], b""), None);
         assert_eq!(text(&["text/plain"], b"\0"), None);
+    }
+
+    #[test]
+    fn offered_file_name_parses_rfc_2045_parameters() {
+        let mime_with_trailing_param =
+            r#"application/octet-stream;name="a cat.png";charset=binary"#;
+        assert_eq!(
+            offered_file_name(mime_with_trailing_param, None),
+            Some("a cat.png".to_owned())
+        );
+        assert_eq!(
+            choose_content(&[mime_with_trailing_param], None, ALL),
+            [(0, image(ImageFormat::PNG))]
+        );
+
+        let quoted_semicolon = r#"application/octet-stream; name="a \"b;c\".pdf"; size=12"#;
+        let expected_name = r#"a "b;c".pdf"#;
+        assert_eq!(
+            offered_file_name(quoted_semicolon, None),
+            Some(expected_name.to_owned())
+        );
+        let content = DragContent::choose(
+            &[quoted_semicolon],
+            None,
+            ExternalContentKinds::default(),
+            |at| at,
+        );
+        match content {
+            DragContent::File(files, sources) => {
+                let paths = files.paths();
+                let [path] = paths.paths() else {
+                    panic!("one file is offered");
+                };
+                assert_eq!(path.file_name().unwrap().to_str().unwrap(), expected_name);
+                assert_eq!(sources, [(0, FileSource::Contents)]);
+            }
+            content => panic!("expected promised file, got {content:?}"),
+        }
+
+        let reordered_upper = r#"application/octet-stream;charset=binary;NAME="cat.png""#;
+        assert_eq!(
+            offered_file_name(reordered_upper, None),
+            Some("cat.png".to_owned())
+        );
+        assert_eq!(
+            choose_content(&[reordered_upper], None, ALL),
+            [(0, image(ImageFormat::PNG))]
+        );
+
+        let unquoted = "application/octet-stream; name=cat.png; charset=binary";
+        assert_eq!(
+            offered_file_name(unquoted, None),
+            Some("cat.png".to_owned())
+        );
+        assert_eq!(
+            choose_content(&[unquoted], None, ALL),
+            [(0, image(ImageFormat::PNG))]
+        );
+
+        assert_eq!(
+            offered_file_name("APPLICATION/OCTET-STREAM ; name = \"cat.png\" ;", None),
+            Some("cat.png".to_owned())
+        );
+        assert_eq!(
+            offered_file_name("application/octet-stream;charset=binary", Some("a.pdf")),
+            Some("a.pdf".to_owned())
+        );
+        assert_eq!(
+            offered_file_name("application/octet-stream;charset=binary", None),
+            None
+        );
+
+        for invalid in [
+            r#"application/octet-stream;name="unclosed.pdf"#,
+            r#"application/octet-stream;name=""#,
+            r#"application/octet-stream;name="ok.png"extra"#,
+            r#"application/octet-stream;name="a\""#,
+            r#"application/octet-stream;name="""#,
+            "application/octet-stream;name=",
+            r#"application/octet-stream;name="a.png";name="b.png""#,
+            r#"application/octet-stream;name="a.png";broken"#,
+            "application/octet-stream;name=a b.png",
+        ] {
+            assert_eq!(offered_file_name(invalid, None), None, "{invalid}");
+            assert_eq!(
+                offered_file_name(invalid, Some("fallback.pdf")),
+                None,
+                "{invalid}"
+            );
+        }
     }
 }
