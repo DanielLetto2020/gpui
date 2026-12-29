@@ -1367,7 +1367,7 @@ fn read_representations(
             deferred_text.get_or_insert(data);
             continue;
         }
-        if image.is_none() && advertised.is_some() && !images.is_empty() {
+        if image.is_none() && advertised.is_some() {
             log::trace!("Conversion to atom {target} responded with atom {format}, not text");
             continue;
         }
@@ -2783,6 +2783,92 @@ mod tests {
             assert_eq!(data.format, target_text);
             assert_eq!(data.into_text(latin1).unwrap(), "caf\u{fffd}");
         }
+    }
+
+    #[test]
+    fn non_text_reply_on_text_only_clipboard_falls_back_to_remaining_text_targets() {
+        let latin1 = Atom::from(AtomEnum::STRING);
+        let mut attempts = Vec::new();
+        let result = read_representations(
+            &[],
+            &TextFormats {
+                utf8: &[1],
+                fallback: &[5, latin1],
+            },
+            &[],
+            Some(&[1, 5, latin1]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                attempts.push(target);
+                let (format, bytes) = match target {
+                    1 | 5 => (12, vec![42]),
+                    t if t == latin1 => (latin1, b"caf\xe9".to_vec()),
+                    _ => panic!("unexpected target {target}"),
+                };
+                Ok(ClipboardData { bytes, format })
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [1, 5, latin1]);
+        let ReadData::Text(data) = result else {
+            panic!("expected text");
+        };
+        assert_eq!(data.format, latin1);
+        assert_eq!(data.into_text(latin1).unwrap(), "café");
+    }
+
+    #[test]
+    fn non_text_reply_after_damaged_utf8_preserves_lossy_fallback() {
+        let latin1 = Atom::from(AtomEnum::STRING);
+        let mut attempts = Vec::new();
+        let result = read_representations(
+            &[],
+            &TextFormats {
+                utf8: &[1],
+                fallback: &[5],
+            },
+            &[],
+            Some(&[1, 5]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                attempts.push(target);
+                let (format, bytes) = match target {
+                    1 => (1, b"caf\xe9".to_vec()),
+                    5 => (12, vec![42]),
+                    _ => panic!("unexpected target {target}"),
+                };
+                Ok(ClipboardData { bytes, format })
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [1, 5]);
+        let ReadData::Text(data) = result else {
+            panic!("expected text");
+        };
+        assert_eq!(data.format, 1);
+        assert_eq!(data.into_text(latin1).unwrap(), "caf\u{fffd}");
+    }
+
+    #[test]
+    fn only_non_text_reply_on_text_only_clipboard_returns_content_not_available() {
+        let result = read_representations(
+            &[],
+            &TextFormats {
+                utf8: &[1],
+                fallback: &[],
+            },
+            &[],
+            Some(&[1]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                assert_eq!(target, 1);
+                Ok(ClipboardData {
+                    bytes: vec![42],
+                    format: 12,
+                })
+            },
+        );
+        assert!(matches!(result, Err(Error::ContentNotAvailable)));
     }
 
     #[test]
