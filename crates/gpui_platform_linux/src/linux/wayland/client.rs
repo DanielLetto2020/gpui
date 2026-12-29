@@ -3014,6 +3014,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     state.ime_commits = 0;
                     state.ime_session = 0;
                     state.composing = false;
+                    state.ime_enabled = None;
+                    state.ime_surrounding = None;
+                    state.ime_content_hint = ContentHint::None;
+                    state.last_ime_cursor_rectangle = None;
                 }
 
                 state.text_input = state
@@ -6025,6 +6029,98 @@ mod tests {
         assert_eq!(told(), Some(vec![0x1 | 0x2 | 0x4, 0]));
         window.set_text_input_configuration(Default::default());
         assert_eq!(told(), Some(vec![0, 0]));
+    }
+
+    #[test]
+    fn replacing_text_input_resets_cached_ime_state() {
+        use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3 as ime_protocol;
+
+        const TEXT_INPUT: RegistryEvent =
+            RegistryEvent::Global(100, "zwp_text_input_manager_v3", 1);
+        let client = TestClient::connect_with(&[TEXT_INPUT], &[]);
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Keyboard),
+            },
+        );
+        let mut window = client.open_window();
+        client.state_mut().keyboard_focused_window = Some(window.0.clone());
+        let old_text_input = client.state().text_input.clone().expect("text input");
+        client.send(
+            &old_text_input,
+            zwp_text_input_v3::Event::Enter {
+                surface: window.0.surface(),
+            },
+        );
+        let ime = WaylandClientStatePtr(Rc::downgrade(&client.wayland.0));
+        ime.enable_ime();
+        window.set_text_input_configuration(gpui::TextInputConfiguration {
+            autocapitalize: gpui::Autocapitalize::Sentences,
+            suggestions: true,
+            ..Default::default()
+        });
+        ime.update_surrounding_text(Some(("hello".to_owned(), 2, 2)));
+        ime.update_ime_position(Bounds::new(
+            point(px(10.0), px(20.0)),
+            size(px(2.0), px(16.0)),
+        ));
+        assert_eq!(client.state().ime_enabled, Some(true));
+        assert_eq!(
+            client.state().ime_surrounding,
+            Some(("hello".to_owned(), 2, 2))
+        );
+        assert_ne!(client.state().ime_content_hint, ContentHint::None);
+        assert!(client.state().last_ime_cursor_rectangle.is_some());
+        assert!(client.state().ime_commits > 0);
+        assert!(client.state().ime_surface.is_some());
+
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::empty()),
+            },
+        );
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Keyboard),
+            },
+        );
+
+        let new_text_input = client.state().text_input.clone().expect("new text input");
+        let new_id = new_text_input.id().protocol_id();
+        assert_ne!(old_text_input.id().protocol_id(), new_id);
+        assert_eq!(client.state().ime_surface, None);
+        assert_eq!(client.state().ime_commits, 0);
+        assert_eq!(client.state().ime_enabled, None);
+        assert_eq!(client.state().ime_surrounding, None);
+        assert_eq!(client.state().ime_content_hint, ContentHint::None);
+        assert_eq!(client.state().last_ime_cursor_rectangle, None);
+
+        client.state_mut().keyboard_focused_window = Some(window.0.clone());
+        window.set_text_input_configuration(Default::default());
+        ime.update_content_type();
+        ime.update_surrounding_text(Some(("world".to_owned(), 5, 5)));
+        ime.update_ime_position(Bounds::new(
+            point(px(30.0), px(40.0)),
+            size(px(2.0), px(16.0)),
+        ));
+
+        assert_eq!(client.state().ime_commits, 0);
+        for opcode in [
+            ime_protocol::REQ_SET_CONTENT_TYPE_OPCODE,
+            ime_protocol::REQ_SET_SURROUNDING_TEXT_OPCODE,
+            ime_protocol::REQ_SET_CURSOR_RECTANGLE_OPCODE,
+            ime_protocol::REQ_COMMIT_OPCODE,
+        ] {
+            assert_eq!(
+                client.requests(new_id, opcode),
+                Vec::<Vec<u32>>::new(),
+                "unexpected request opcode {opcode} on new un-entered text_input"
+            );
+        }
     }
 
     #[gpui::test]
