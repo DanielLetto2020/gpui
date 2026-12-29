@@ -4923,11 +4923,17 @@ fn xdnd_offered_atoms(
     let [source, flags, first, second, third] = data.as_data32();
     if flags & 1 != 0 {
         let reply = read_type_list(source);
-        let offered = reply.as_ref().and_then(|reply| reply.value32());
-        offered.into_iter().flatten().collect()
-    } else {
-        vec![first, second, third]
+        let atoms: Vec<_> = reply
+            .as_ref()
+            .and_then(|reply| reply.value32())
+            .into_iter()
+            .flatten()
+            .collect();
+        if !atoms.is_empty() {
+            return atoms;
+        }
     }
+    vec![first, second, third]
 }
 
 fn xdnd_preferred_atom(
@@ -6312,6 +6318,72 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn xdnd_enter_falls_back_to_inline_atoms_when_type_list_is_unusable() {
+        let source = 100;
+        let plain: xproto::Atom = 10;
+        let plain_utf8: xproto::Atom = 11;
+        let uri_list: xproto::Atom = 12;
+        let extra: xproto::Atom = 13;
+        let data = ClientMessageData::from([source, (5 << 24) | 1, plain, plain_utf8, uri_list]);
+
+        assert_eq!(
+            xdnd_offered_atoms(data, |window| {
+                assert_eq!(window, source);
+                None
+            }),
+            vec![plain, plain_utf8, uri_list]
+        );
+
+        let wrong_format = xproto::GetPropertyReply {
+            format: 8,
+            type_: AtomEnum::ATOM.into(),
+            value_len: 4,
+            value: vec![1, 2, 3, 4],
+            ..Default::default()
+        };
+        assert_eq!(
+            xdnd_offered_atoms(data, |window| {
+                assert_eq!(window, source);
+                Some(wrong_format)
+            }),
+            vec![plain, plain_utf8, uri_list]
+        );
+
+        let empty_reply = xproto::GetPropertyReply {
+            format: 32,
+            type_: AtomEnum::ATOM.into(),
+            value_len: 0,
+            value: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            xdnd_offered_atoms(data, |window| {
+                assert_eq!(window, source);
+                Some(empty_reply)
+            }),
+            vec![plain, plain_utf8, uri_list]
+        );
+
+        let valid_reply = xproto::GetPropertyReply {
+            format: 32,
+            type_: AtomEnum::ATOM.into(),
+            value_len: 4,
+            value: [extra, plain_utf8, plain, uri_list]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            xdnd_offered_atoms(data, |window| {
+                assert_eq!(window, source);
+                Some(valid_reply)
+            }),
+            vec![extra, plain_utf8, plain, uri_list]
+        );
     }
 
     #[test]
