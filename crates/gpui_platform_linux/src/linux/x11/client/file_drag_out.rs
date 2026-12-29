@@ -139,14 +139,13 @@ impl X11Client {
         let (source, is_held, has_button) = (drag.source, drag.is_held(), drag.has_button());
         // The press grabs the pointer for the window of the press. Its moves and its release come
         // to that window, also over another window of this program.
-        let left = MouseButton::Left;
         match event {
             Event::XinputMotion(event) if event.event == source && has_button => {
                 // Another program can take the pointer, and the release with it.
-                let is_down = pressed_button_from_mask(event.button_mask[0]) == Some(left);
+                let (buttons, is_down) = motion_buttons(&event.button_mask);
                 let spot = spot(event);
                 drop(state);
-                self.remember_pointer(event, event.button_mask[0]);
+                self.remember_pointer(event, buttons);
                 self.move_file_drag(is_down.then_some(spot));
                 true
             }
@@ -392,6 +391,14 @@ impl X11ClientState {
     }
 }
 
+fn motion_buttons(button_mask: &[u32]) -> (u32, bool) {
+    let buttons = button_mask.first().copied().unwrap_or(0);
+    (
+        buttons,
+        pressed_button_from_mask(buttons) == Some(MouseButton::Left),
+    )
+}
+
 fn spot(event: &xinput::ButtonPressEvent) -> Spot {
     let pixel = |value: xinput::Fp1616| (value >> 16) as i16;
     Spot {
@@ -514,5 +521,28 @@ impl DragIcon {
         c.configure_window(id, &at)?;
         c.map_window(id)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::motion_buttons;
+
+    #[test]
+    fn motion_buttons_handles_empty_mask_without_panicking() {
+        assert_eq!(motion_buttons(&[]), (0, false));
+    }
+
+    #[test]
+    fn motion_buttons_preserves_first_word_and_left_button_check() {
+        assert_eq!(motion_buttons(&[0]), (0, false));
+        assert_eq!(motion_buttons(&[1 << 1]), (1 << 1, true));
+        assert_eq!(motion_buttons(&[1 << 1, 0xdead]), (1 << 1, true));
+        assert_eq!(motion_buttons(&[1 << 3]), (1 << 3, false));
+        assert_eq!(
+            motion_buttons(&[(1 << 1) | (1 << 3)]),
+            ((1 << 1) | (1 << 3), true)
+        );
+        assert_eq!(motion_buttons(&[1 << 4]), (1 << 4, false));
     }
 }
