@@ -241,6 +241,13 @@ fn escape_xml_attr(value: &str) -> String {
     escaped
 }
 
+fn is_xml_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
 fn unescape_xml_attr(value: &str) -> String {
     let mut unescaped = String::with_capacity(value.len());
     let mut rest = value;
@@ -272,7 +279,8 @@ fn unescape_xml_attr(value: &str) -> String {
                             })
                             .and_then(|dec| dec.parse::<u32>().ok())
                     })
-                    .and_then(char::from_u32);
+                    .and_then(char::from_u32)
+                    .filter(|&ch| is_xml_char(ch));
                 if let Some(ch) = decoded {
                     unescaped.push(ch);
                 } else {
@@ -1407,6 +1415,70 @@ mod tests {
         assert_eq!(unescape_xml_attr("&#+65;"), "&#+65;");
         assert_eq!(unescape_xml_attr("&#x+41;"), "&#x+41;");
         assert_eq!(unescape_xml_attr("&#X41;"), "&#X41;");
+    }
+
+    #[test]
+    fn unescape_xml_rejects_forbidden_xml_char_refs() {
+        for forbidden in [
+            "&#0;",
+            "&#x0;",
+            "&#1;",
+            "&#x1;",
+            "&#8;",
+            "&#x8;",
+            "&#11;",
+            "&#xB;",
+            "&#xb;",
+            "&#12;",
+            "&#xC;",
+            "&#xc;",
+            "&#14;",
+            "&#xE;",
+            "&#31;",
+            "&#x1F;",
+            "&#x1f;",
+            "&#55296;",
+            "&#xD800;",
+            "&#57343;",
+            "&#xDFFF;",
+            "&#65534;",
+            "&#xFFFE;",
+            "&#xfffe;",
+            "&#65535;",
+            "&#xFFFF;",
+            "&#xffff;",
+            "&#1114112;",
+            "&#x110000;",
+        ] {
+            assert_eq!(unescape_xml_attr(forbidden), forbidden, "{forbidden}");
+        }
+
+        assert_eq!(unescape_xml_attr("&#9;"), "\t");
+        assert_eq!(unescape_xml_attr("&#x9;"), "\t");
+        assert_eq!(unescape_xml_attr("&#10;"), "\n");
+        assert_eq!(unescape_xml_attr("&#xA;"), "\n");
+        assert_eq!(unescape_xml_attr("&#13;"), "\r");
+        assert_eq!(unescape_xml_attr("&#xD;"), "\r");
+        assert_eq!(unescape_xml_attr("&#32;"), " ");
+        assert_eq!(unescape_xml_attr("&#x20;"), " ");
+        assert_eq!(unescape_xml_attr("&#65;"), "A");
+        assert_eq!(unescape_xml_attr("&#x41;"), "A");
+        assert_eq!(unescape_xml_attr("&#55295;"), "\u{D7FF}");
+        assert_eq!(unescape_xml_attr("&#xD7FF;"), "\u{D7FF}");
+        assert_eq!(unescape_xml_attr("&#57344;"), "\u{E000}");
+        assert_eq!(unescape_xml_attr("&#xE000;"), "\u{E000}");
+        assert_eq!(unescape_xml_attr("&#65533;"), "\u{FFFD}");
+        assert_eq!(unescape_xml_attr("&#xFFFD;"), "\u{FFFD}");
+        assert_eq!(unescape_xml_attr("&#65536;"), "\u{10000}");
+        assert_eq!(unescape_xml_attr("&#x10000;"), "\u{10000}");
+        assert_eq!(unescape_xml_attr("&#1114111;"), "\u{10FFFF}");
+        assert_eq!(unescape_xml_attr("&#x10FFFF;"), "\u{10FFFF}");
+        assert_eq!(unescape_xml_attr("&#128512;"), "\u{1F600}");
+        assert_eq!(unescape_xml_attr("&#x1F600;"), "\u{1F600}");
+        assert_eq!(
+            unescape_xml_attr("file:///tmp/a&#0;b&#x1F;c&#x41;.txt"),
+            "file:///tmp/a&#0;b&#x1F;cA.txt"
+        );
     }
 
     #[test]
