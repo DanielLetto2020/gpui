@@ -110,13 +110,18 @@ fn decode(mut bytes: &[u8]) -> Option<String> {
             [ESCAPE, ..] => return None,
             [first, ..] => {
                 let is_upper = *first >= 0x80;
-                let end = bytes
-                    .iter()
-                    .position(|byte| *byte == ESCAPE || (*byte >= 0x80) != is_upper);
+                let double_byte = lower.filter(|_| !is_upper);
+                let is_gl_graphic = |byte: &u8| (0x21..=0x7e).contains(byte);
+                let is_double_byte = double_byte.is_some() && is_gl_graphic(first);
+                let end = bytes.iter().position(|byte| {
+                    *byte == ESCAPE
+                        || (*byte >= 0x80) != is_upper
+                        || (double_byte.is_some() && is_gl_graphic(byte) != is_double_byte)
+                });
                 let (part, rest) = bytes.split_at(end.unwrap_or(bytes.len()));
                 if is_upper {
                     text.push_str(&decode_part(upper, part));
-                } else if let Some(lower) = lower {
+                } else if let Some(lower) = double_byte.filter(|_| is_double_byte) {
                     let part: Vec<u8> = part.iter().map(|byte| byte | 0x80).collect();
                     let part = decode_part(lower, &part);
                     text.extend(part.chars().map(|sign| libx11_sign(lower, sign)));
@@ -340,5 +345,25 @@ mod tests {
             decode(b"\x1b%/2\x80\x8bbig5-0\x02\xc6\x7f\xc7\x80").as_deref(),
             Some("\u{FFFD}\x7f\u{FFFD}"),
         );
+    }
+
+    #[test]
+    fn preserves_controls_and_spaces_in_double_byte_gl_sets() {
+        for (bytes, text) in [
+            (&b"\x1b$(BG/\nG/\x1b(B"[..], "年\n年"),
+            (b"\x1b$(BG/\tG/\x1b(B", "年\t年"),
+            (b"\x1b$(BG/\r\nG/\x1b(B", "年\r\n年"),
+            (b"\x1b$(BG/ 7n\x1b(B", "年 月"),
+            (b"\x1b$(BG/\x7fG/\x1b(B", "年\x7f年"),
+            (b"\x1b$(B\nG/\x1b(B", "\n年"),
+            (b"\x1b$(B!\nG/\x1b(B", "\u{FFFD}\n年"),
+            (b"\x1b$(ADc\n:C\x1b(B", "你\n好"),
+            (b"\x1b$(ADc\t:C\x1b(B", "你\t好"),
+            (b"\x1b$(CGQ\n19\x1b(B", "한\n국"),
+            (b"\x1b$(CGQ\t19\x1b(B", "한\t국"),
+            (b"\x1b$(BG/\nG/\xe9\x1b(B", "年\n年é"),
+        ] {
+            assert_eq!(decode(bytes).as_deref(), Some(text), "bytes: {bytes:?}");
+        }
     }
 }
