@@ -91,10 +91,14 @@ impl InputOrder {
 
     pub(super) fn forget(&mut self, window: xproto::Window) {
         self.unanswered.retain(|sent| sent.window != window);
+        if self.unanswered.is_empty() {
+            self.is_blocked = false;
+        }
     }
 
     pub(super) fn forget_all(&mut self) {
         self.unanswered.clear();
+        self.is_blocked = false;
     }
 
     /// Forgets the keys of an input method that has been silent for too long. Only call this once
@@ -297,5 +301,76 @@ mod tests {
         order.sent(&press(38), now);
         order.forget(7);
         assert_eq!(order.time_left(now), None);
+    }
+
+    #[test]
+    fn forgetting_the_last_key_lets_a_new_key_start_a_fresh_wait() {
+        let mut order = InputOrder::default();
+        let now = Instant::now();
+        order.sent(&press(38), now);
+        assert!(order.take_in(Turn::Waits, click()).is_none());
+        order.forget(7);
+
+        let later = now + ANSWER_LIMIT;
+        order.sent(&press(56), later);
+        assert_eq!(order.time_left(later), Some(ANSWER_LIMIT));
+        order.give_up(later);
+        assert_eq!(name(order.next()), "nothing");
+        assert_eq!(order.time_left(later), Some(ANSWER_LIMIT));
+
+        let almost = later + ANSWER_LIMIT - Duration::from_millis(1);
+        order.give_up(almost);
+        assert_eq!(name(order.next()), "nothing");
+
+        order.give_up(later + ANSWER_LIMIT);
+        assert_eq!(name(order.next()), "button press");
+        assert_eq!(order.time_left(later + ANSWER_LIMIT), None);
+    }
+
+    #[test]
+    fn forgetting_all_keys_lets_a_new_key_start_a_fresh_wait() {
+        let mut order = InputOrder::default();
+        let now = Instant::now();
+        order.sent(&press(38), now);
+        assert!(order.take_in(Turn::Waits, click()).is_none());
+        order.forget_all();
+
+        let later = now + ANSWER_LIMIT;
+        order.sent(&press(56), later);
+        assert_eq!(order.time_left(later), Some(ANSWER_LIMIT));
+        order.give_up(later);
+        assert_eq!(name(order.next()), "nothing");
+        assert_eq!(order.time_left(later), Some(ANSWER_LIMIT));
+
+        let almost = later + ANSWER_LIMIT - Duration::from_millis(1);
+        order.give_up(almost);
+        assert_eq!(name(order.next()), "nothing");
+
+        order.give_up(later + ANSWER_LIMIT);
+        assert_eq!(name(order.next()), "button press");
+        assert_eq!(order.time_left(later + ANSWER_LIMIT), None);
+    }
+
+    #[test]
+    fn forgetting_one_window_keeps_waiting_deadline_for_another_window() {
+        let mut order = InputOrder::default();
+        let now = Instant::now();
+        let other = xproto::KeyPressEvent {
+            event: 8,
+            ..press(56)
+        };
+        order.sent(&press(38), now);
+        order.sent(&other, now);
+        assert!(order.take_in(Turn::Waits, click()).is_none());
+        order.forget(7);
+
+        let almost = now + ANSWER_LIMIT - Duration::from_millis(1);
+        order.sent(&release(56), almost);
+        assert_eq!(order.time_left(almost), Some(Duration::from_millis(1)));
+        order.give_up(almost);
+        assert_eq!(name(order.next()), "nothing");
+
+        order.give_up(now + ANSWER_LIMIT);
+        assert_eq!(name(order.next()), "button press");
     }
 }
