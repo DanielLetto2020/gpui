@@ -47,6 +47,26 @@ fn token(value: &str) -> Option<&str> {
     .then_some(s)
 }
 
+fn value_eq_ignore_ascii_case(raw_value: &str, expected: &str) -> bool {
+    let mut expected_bytes = expected.bytes();
+    let mut escaped = false;
+    for ch in raw_value.chars() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        let Some(expected_byte) = expected_bytes.next() else {
+            return false;
+        };
+        if !ch.is_ascii() || !(ch as u8).eq_ignore_ascii_case(&expected_byte) {
+            return false;
+        }
+    }
+    !escaped && expected_bytes.next().is_none()
+}
+
 fn encoding(mime: &str) -> Option<Encoding> {
     let (media, mut rest) = mime.split_once(';')?;
     if !media
@@ -59,6 +79,14 @@ fn encoding(mime: &str) -> Option<Encoding> {
     let mut format = false;
     let mut delsp = false;
     while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after_semi) = rest.strip_prefix(';') {
+            rest = after_semi;
+            continue;
+        }
         let (key, raw) = rest.split_once('=')?;
         let key = token(key)?;
         let (value, next) = parameter_value(raw.trim_start_matches([' ', '\t']))?;
@@ -69,23 +97,27 @@ fn encoding(mime: &str) -> Option<Encoding> {
             }
         } else if key.eq_ignore_ascii_case("format") {
             if format
-                || !(value.eq_ignore_ascii_case("flowed") || value.eq_ignore_ascii_case("fixed"))
+                || !(value_eq_ignore_ascii_case(value, "flowed")
+                    || value_eq_ignore_ascii_case(value, "fixed"))
             {
                 return None;
             }
             format = true;
         } else if key.eq_ignore_ascii_case("delsp") {
-            if delsp || !(value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("no")) {
+            if delsp
+                || !(value_eq_ignore_ascii_case(value, "yes")
+                    || value_eq_ignore_ascii_case(value, "no"))
+            {
                 return None;
             }
             delsp = true;
         }
     }
     match charset? {
-        s if s.eq_ignore_ascii_case("utf-16le") => Some(Encoding::Utf16Le),
-        s if s.eq_ignore_ascii_case("utf-16be") => Some(Encoding::Utf16Be),
-        s if s.eq_ignore_ascii_case("utf-16") => Some(Encoding::Utf16),
-        s if s.eq_ignore_ascii_case("iso-8859-1") => Some(Encoding::Latin1),
+        s if value_eq_ignore_ascii_case(s, "utf-16le") => Some(Encoding::Utf16Le),
+        s if value_eq_ignore_ascii_case(s, "utf-16be") => Some(Encoding::Utf16Be),
+        s if value_eq_ignore_ascii_case(s, "utf-16") => Some(Encoding::Utf16),
+        s if value_eq_ignore_ascii_case(s, "iso-8859-1") => Some(Encoding::Latin1),
         _ => None,
     }
 }
@@ -232,6 +264,33 @@ mod tests {
             ),
             ("text/plain;charset=utf-16le", &[0][..], None),
             ("text/plain;charset=utf-16be", &[0xd8, 0][..], None),
+            ("text/plain;charset=utf-16le; ", &[65, 0][..], Some("A")),
+            ("text/plain;charset=utf-16le;\t ", &[65, 0][..], Some("A")),
+            (
+                "text/plain;; charset=utf-16le; ; format=flowed;",
+                &[65, 0][..],
+                Some("A"),
+            ),
+            (
+                r#"text/plain; ; charset="utf\-16le"; format="fl\owed"; delsp="y\es"; "#,
+                &[65, 0][..],
+                Some("A"),
+            ),
+            (
+                r#"text/plain;charset="\U\T\F\-16\B\E""#,
+                &[0, 66][..],
+                Some("B"),
+            ),
+            (
+                r#"text/plain;charset="ISO\-8859\-1";format="fi\xed";delsp="n\o""#,
+                &[0xe9][..],
+                Some("é"),
+            ),
+            (
+                r#"text/plain;name="a\\";charset="utf\-16";;"#,
+                &[0xff, 0xfe, 65, 0][..],
+                Some("A"),
+            ),
         ] {
             let mut offer = DataOffer::new(Source(mime, bytes));
             offer.add_mime_type(mime.into());
@@ -321,8 +380,27 @@ mod tests {
             "text/plain;charset=utf-16le;charset=utf-16be",
             "text/plain;format=flowed;charset=unknown",
             "text/plain;charset=utf-16le;format=flowed;format=fixed",
+            r#"text/plain;charset="utf-16le\""#,
+            r#"text/plain;charset="utf-16le\\""#,
+            r#"text/plain;charset="utf-16le\"#,
+            r#"text/plain;charset="utf-16le"extra"#,
+            "text/plain;charset=\"utf-16\x00le\"",
+            "text/plain;charset=\"utf-16\\\x00le\"",
+            "text/plain;charset=\"utf-16\\\x7fle\"",
+            "text/plain;charset=\"utf-16\r\nle\"",
+            "text/plain; ;",
+            "text/plain;charset=utf-16le; \n",
+            r#"text/plain;charset="utf-16le";format="fl\owed";format="fixed""#,
+            r#"text/plain;charset="utf-16le";delsp="y\es";delsp="no""#,
+            r#"text/plain;charset="utf\-16le";charset=utf-16be"#,
+            r#"text/plain;charset="utf-16le";format="fl\ow";delsp="yes""#,
+            r#"text/plain;charset="utf-16le";delsp="y\e""#,
+            r#"text/plain;name="a\\";charset="utf-16le\";x=1"#,
+            r#"text/plain;charset="utf-16l\é""#,
+            r#"text/plain;charset=utf\-16le"#,
         ] {
             assert!(encoding(mime).is_none());
         }
+        assert!(!value_eq_ignore_ascii_case("utf-16le\\", "utf-16le"));
     }
 }
