@@ -342,12 +342,30 @@ fn update_xbel(
 
     let (xbel_start, xbel_open_end) = find_opening_tag(xml, 0, "xbel")
         .ok_or_else(|| invalid_xbel("missing <xbel> root element"))?;
-    let (xbel_close_start, _) = find_closing_tag(xml, xbel_open_end, "xbel")
-        .ok_or_else(|| invalid_xbel("missing </xbel> closing tag"))?;
+    let open_tag = &xml[xbel_start..xbel_open_end];
+    let self_closing = is_self_closing_tag(open_tag);
+    let xbel_close_start = if self_closing {
+        None
+    } else {
+        Some(
+            find_closing_tag(xml, xbel_open_end, "xbel")
+                .ok_or_else(|| invalid_xbel("missing </xbel> closing tag"))?
+                .0,
+        )
+    };
 
     let mut out = String::with_capacity(xml.len() + 512);
-    let open_tag = &xml[xbel_start..xbel_open_end];
-    out.push_str(&xml[..xbel_open_end - 1]);
+    if self_closing {
+        let open_body = open_tag
+            .strip_suffix('>')
+            .and_then(|inner| inner.trim_end().strip_suffix('/'))
+            .map(str::trim_end)
+            .ok_or_else(|| invalid_xbel("invalid self-closing <xbel> root element"))?;
+        out.push_str(&xml[..xbel_start]);
+        out.push_str(open_body);
+    } else {
+        out.push_str(&xml[..xbel_open_end - 1]);
+    }
     if get_attr(open_tag, "xmlns:bookmark").is_none() {
         out.push_str(r#" xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks""#);
     }
@@ -355,6 +373,23 @@ fn update_xbel(
         out.push_str(r#" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info""#);
     }
     out.push('>');
+
+    let Some(xbel_close_start) = xbel_close_start else {
+        out.push('\n');
+        out.push_str(&format_bookmark_element(
+            uri,
+            mime_type,
+            app_name,
+            app_exec,
+            now_rfc3339,
+        ));
+        out.push_str(XBEL_CLOSE);
+        out.push_str(&xml[xbel_open_end..]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return Ok(out);
+    };
 
     let mut cursor = xbel_open_end;
     while let Some((bm_start, bm_open_end)) = find_opening_tag(xml, cursor, "bookmark") {
@@ -1486,5 +1521,125 @@ mod tests {
             None
         );
         assert_eq!(find_closing_tag("<![CDATA[</xbel>", 0, "xbel"), None);
+    }
+
+    #[test]
+    fn update_xbel_handles_self_closing_root_element() {
+        let dir = TestDir::new("self-closing-root");
+        let xbel = dir.path().join("recently-used.xbel");
+        let input = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xbel version=\"1.0\"/>\n";
+        fs::write(&xbel, input).unwrap();
+        record_in(
+            Path::new("/tmp/a.txt"),
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+            &xbel,
+        )
+        .unwrap();
+        let recorded = fs::read_to_string(&xbel).unwrap();
+        assert!(recorded.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(recorded.contains(
+            "<xbel version=\"1.0\" xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\" xmlns:mime=\"http://www.freedesktop.org/standards/shared-mime-info\">\n"
+        ));
+        assert!(recorded.contains("href=\"file:///tmp/a.txt\""));
+        assert!(recorded.ends_with("</xbel>\n"));
+        assert!(!recorded.ends_with("</xbel>\n\n"));
+
+        let spaced = update_xbel(
+            Some("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xbel version=\"1.0\" />\n"),
+            Path::new("/tmp/a.txt"),
+            "file:///tmp/a.txt",
+            "text/plain",
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(spaced, recorded);
+
+        let with_namespaces = update_xbel(
+            Some(
+                "<xbel version=\"1.0\" xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\" xmlns:mime=\"http://www.freedesktop.org/standards/shared-mime-info\"/>\n",
+            ),
+            Path::new("/tmp/a.txt"),
+            "file:///tmp/a.txt",
+            "text/plain",
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(with_namespaces.matches("xmlns:bookmark=").count(), 1);
+        assert_eq!(with_namespaces.matches("xmlns:mime=").count(), 1);
+        assert!(with_namespaces.ends_with("</xbel>\n"));
+
+        let with_trailing = update_xbel(
+            Some("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xbel version=\"1.0\"/><!-- tail -->\n"),
+            Path::new("/tmp/a.txt"),
+            "file:///tmp/a.txt",
+            "text/plain",
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap();
+        assert!(with_trailing.ends_with("</xbel><!-- tail -->\n"));
+
+        let no_newline = update_xbel(
+            Some("<xbel version=\"1.0\" xmlns:bookmark=\"http://example.invalid/custom\" />"),
+            Path::new("/tmp/a.txt"),
+            "file:///tmp/a.txt",
+            "text/plain",
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(no_newline.matches("xmlns:bookmark=").count(), 1);
+        assert!(no_newline.contains("http://example.invalid/custom"));
+        assert_eq!(no_newline.matches("xmlns:mime=").count(), 1);
+        assert!(no_newline.ends_with("</xbel>\n"));
+
+        let bare = update_xbel(
+            Some("<xbel/>"),
+            Path::new("/tmp/a.txt"),
+            "file:///tmp/a.txt",
+            "text/plain",
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap();
+        assert!(bare.starts_with(
+            "<xbel xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\" xmlns:mime=\"http://www.freedesktop.org/standards/shared-mime-info\">\n"
+        ));
+        assert!(bare.ends_with("</xbel>\n"));
+
+        let second = update_xbel(
+            Some(&recorded),
+            Path::new("/tmp/b.txt"),
+            "file:///tmp/b.txt",
+            "text/plain",
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:01Z",
+        )
+        .unwrap();
+        assert_eq!(second.matches("<bookmark ").count(), 2);
+        assert_eq!(second.matches("xmlns:bookmark=").count(), 1);
+        assert_eq!(second.matches("xmlns:mime=").count(), 1);
+
+        let unclosed = update_xbel(
+            Some("<xbel version=\"1.0\">"),
+            Path::new("/tmp/a.txt"),
+            "file:///tmp/a.txt",
+            "text/plain",
+            "Telegram",
+            "telegram %u",
+            "2026-12-29T00:00:00Z",
+        )
+        .unwrap_err();
+        assert!(unclosed.to_string().contains("missing </xbel> closing tag"));
     }
 }
