@@ -190,7 +190,7 @@ fn decode_big5(bytes: &[u8]) -> String {
     if !sign.is_empty() {
         return sign.into();
     }
-    if let [first @ 0xc6..=0xc7, second @ 0x40..=0xff] = *bytes {
+    if let [first @ 0xc6..=0xc7, second @ (0x40..=0x7e | 0xa1..=0xfe)] = *bytes {
         // 157 characters start with the same byte.
         let column = second - if second < 0x80 { 0x40 } else { 0x62 };
         let index = usize::from(first - 0xc6) * 157 + usize::from(column);
@@ -314,5 +314,31 @@ mod tests {
             assert_eq!(rewrite(&commit(text)), None);
             assert_eq!(rewrite(&preedit(text)), None);
         }
+    }
+
+    #[test]
+    fn falls_through_for_invalid_big5_trail_bytes() {
+        for first in 0xc6..=0xc7 {
+            for second in (0x7f..=0xa0).chain(std::iter::once(0xff)) {
+                let bytes = [first, second];
+                let expected = decode_part(encoding_rs::BIG5, &bytes);
+                assert_eq!(
+                    decode_big5(&bytes),
+                    expected,
+                    "unexpected decoding for Big5 bytes {first:#04x} {second:#04x}",
+                );
+            }
+        }
+        assert_eq!(decode_big5(b"\xc6\xa1"), "ヾ");
+        assert_eq!(decode_big5(b"\xc6\x7f"), "\u{FFFD}\x7f");
+        assert_eq!(decode_big5(b"\xc7\x7f"), "\u{FFFD}\x7f");
+        assert_eq!(decode_big5(b"\xc7\x80"), "\u{FFFD}");
+        assert_eq!(decode_big5(b"\xc7\xa0"), "\u{FFFD}");
+        assert_eq!(decode_big5(b"\xc6\xff"), "\u{FFFD}");
+        assert_eq!(decode_big5(b"\xc7\xff"), "\u{FFFD}");
+        assert_eq!(
+            decode(b"\x1b%/2\x80\x8bbig5-0\x02\xc6\x7f\xc7\x80").as_deref(),
+            Some("\u{FFFD}\x7f\u{FFFD}"),
+        );
     }
 }
