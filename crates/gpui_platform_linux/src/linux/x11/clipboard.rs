@@ -1126,7 +1126,8 @@ impl Inner {
             return Ok(false);
         };
         let mut atoms = atoms.collect::<Vec<_>>();
-        for pair in atoms.chunks_exact_mut(2) {
+        let mut pairs = atoms.chunks_exact_mut(2);
+        for pair in &mut pairs {
             let request = SelectionRequestEvent {
                 target: pair[0],
                 property: pair[1],
@@ -1136,6 +1137,9 @@ impl Inner {
                 // This is how the requestor learns which targets are missing.
                 pair[0] = NONE;
             }
+        }
+        if let Some(trailing) = pairs.into_remainder().first_mut() {
+            *trailing = NONE;
         }
         conn.change_property32(
             PropMode::REPLACE,
@@ -3125,6 +3129,178 @@ mod tests {
         assert_eq!(
             updated,
             vec![NONE, NONE, NONE, NONE, NONE, NONE, utf8, valid_prop]
+        );
+    }
+
+    #[test]
+    fn multiple_marks_odd_trailing_target_none() {
+        use std::io::{Read, Write};
+
+        let run = |build_atoms: fn(&Atoms, Atom) -> Vec<Atom>,
+                   expect_valid: bool,
+                   expected: fn(&Atoms, Atom) -> Vec<Atom>| {
+            let listener = (50..=5000)
+                .find_map(|d| TcpListener::bind(("127.0.0.1", 6000 + d)).ok())
+                .unwrap();
+            let display = format!("127.0.0.1:{}", listener.local_addr().unwrap().port() - 6000);
+            let pairs = Arc::new(Mutex::new(Vec::<Atom>::new()));
+            let pair_type = Arc::new(AtomicU32::new(0));
+            let writes = Arc::new(Mutex::new(Vec::<(Atom, Vec<u8>)>::new()));
+            let notified = Arc::new(Mutex::new(Vec::<Atom>::new()));
+
+            let server_pairs = pairs.clone();
+            let server_pair_type = pair_type.clone();
+            let server_writes = writes.clone();
+            let server_notified = notified.clone();
+            let server = std::thread::spawn(move || {
+                use x11rb::protocol::xproto::*;
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut setup = [0; 12];
+                stream.read_exact(&mut setup).unwrap();
+                for field in [[setup[6], setup[7]], [setup[8], setup[9]]] {
+                    let len = usize::from(u16::from_ne_bytes(field)).next_multiple_of(4);
+                    stream.read_exact(&mut vec![0; len]).unwrap();
+                }
+                let setup = Setup {
+                    status: 1,
+                    protocol_major_version: 11,
+                    length: 18,
+                    resource_id_base: 0x0020_0000,
+                    resource_id_mask: 0x001f_ffff,
+                    maximum_request_length: u16::MAX,
+                    roots: vec![Screen {
+                        root: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                stream.write_all(&setup.serialize()).unwrap();
+
+                for sequence in 1u16.. {
+                    let mut header = [0; 4];
+                    if stream.read_exact(&mut header).is_err() {
+                        return;
+                    }
+                    let [opcode, _, lo, hi] = header;
+                    let mut body = vec![0; usize::from(u16::from_ne_bytes([lo, hi])) * 4 - 4];
+                    stream.read_exact(&mut body).unwrap();
+                    let mut reply = [0; 32];
+                    reply[0] = 1;
+                    reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
+                    match opcode {
+                        GET_PROPERTY_REQUEST => {
+                            let atoms = server_pairs.lock().clone();
+                            let len = u32::try_from(atoms.len()).unwrap();
+                            reply[1] = 32;
+                            reply[4..8].copy_from_slice(&len.to_ne_bytes());
+                            reply[8..12].copy_from_slice(
+                                &server_pair_type.load(Ordering::Relaxed).to_ne_bytes(),
+                            );
+                            reply[16..20].copy_from_slice(&len.to_ne_bytes());
+                            stream.write_all(&reply).unwrap();
+                            for atom in atoms {
+                                stream.write_all(&atom.to_ne_bytes()).unwrap();
+                            }
+                            continue;
+                        }
+                        CHANGE_PROPERTY_REQUEST => {
+                            let property = u32::from_ne_bytes(body[4..8].try_into().unwrap());
+                            let format = body[12];
+                            let data_len =
+                                u32::from_ne_bytes(body[16..20].try_into().unwrap()) as usize;
+                            let byte_len = data_len * usize::from(format / 8);
+                            server_writes
+                                .lock()
+                                .push((property, body[20..20 + byte_len].to_vec()));
+                            continue;
+                        }
+                        SEND_EVENT_REQUEST => {
+                            let property = u32::from_ne_bytes(body[28..32].try_into().unwrap());
+                            server_notified.lock().push(property);
+                            continue;
+                        }
+                        QUERY_EXTENSION_REQUEST
+                        | GET_SELECTION_OWNER_REQUEST
+                        | GET_INPUT_FOCUS_REQUEST => {}
+                        INTERN_ATOM_REQUEST => {
+                            reply[8..12].copy_from_slice(&u32::from(sequence).to_ne_bytes());
+                        }
+                        _ => continue,
+                    }
+                    stream.write_all(&reply).unwrap();
+                }
+            });
+
+            let inner = Inner::new(&display).unwrap();
+            let multiple_prop = 500;
+            let valid_prop = 501;
+            let utf8 = inner.atoms.UTF8_STRING;
+            *inner.clipboard.acquired_at.lock() = Some(123);
+            *inner.clipboard.data.write() = Some(vec![Arc::new(ClipboardData {
+                bytes: b"hello".to_vec(),
+                format: utf8,
+            })]);
+            pair_type.store(inner.atoms.ATOM, Ordering::Relaxed);
+            *pairs.lock() = build_atoms(&inner.atoms, valid_prop);
+            let want = expected(&inner.atoms, valid_prop);
+
+            let mut transfers = IncrTransfers::default();
+            let event = SelectionRequestEvent {
+                response_type: 0,
+                sequence: 1,
+                time: 0,
+                owner: inner.server.win_id,
+                requestor: 0x0040_0001,
+                selection: inner.atoms.CLIPBOARD,
+                target: inner.atoms.MULTIPLE,
+                property: multiple_prop,
+            };
+            inner
+                .handle_selection_request(event, &mut transfers)
+                .unwrap();
+            inner
+                .server
+                .conn
+                .get_input_focus()
+                .unwrap()
+                .reply()
+                .unwrap();
+
+            let recorded = writes.lock().clone();
+            let events = notified.lock().clone();
+            drop(inner);
+            server.join().unwrap();
+
+            assert_eq!(events, vec![multiple_prop]);
+            assert_eq!(recorded.iter().any(|(p, _)| *p == valid_prop), expect_valid);
+            if expect_valid {
+                let (_, valid_bytes) = recorded
+                    .iter()
+                    .find(|(p, _)| *p == valid_prop)
+                    .expect("missing write for valid property");
+                assert_eq!(valid_bytes, b"hello");
+            }
+            let (_, multiple_bytes) = recorded
+                .iter()
+                .find(|(p, _)| *p == multiple_prop)
+                .expect("missing write for MULTIPLE property");
+            let updated: Vec<Atom> = multiple_bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(updated, want);
+        };
+
+        run(|a, _| vec![a.UTF8_STRING], false, |_, _| vec![NONE]);
+        run(
+            |a, p| vec![a.UTF8_STRING, p, a.TARGETS],
+            true,
+            |a, p| vec![a.UTF8_STRING, p, NONE],
+        );
+        run(
+            |a, p| vec![a.UTF8_STRING, p],
+            true,
+            |a, p| vec![a.UTF8_STRING, p],
         );
     }
 }
