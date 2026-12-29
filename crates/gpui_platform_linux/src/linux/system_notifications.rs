@@ -438,8 +438,7 @@ impl ServerConnection {
             self.shown.insert(id, post);
         }
         // A post that was sent before the id of the earlier one was known didn't replace it.
-        let stale = if wanted { replaced } else { Some(id) };
-        if let Some(stale) = stale.filter(|stale| on_screen != Some(*stale)) {
+        if let Some(stale) = stale_notification_id(wanted, replaced, id, on_screen, &self.shown) {
             self.shown.remove(&stale);
             self.withdraw(stale).await;
         }
@@ -635,6 +634,21 @@ fn plain_body(body: &str, capabilities: &[String]) -> String {
     }
 }
 
+fn stale_notification_id(
+    wanted: bool,
+    replaced: Option<u32>,
+    id: u32,
+    on_screen: Option<u32>,
+    shown: &FxHashMap<u32, Post>,
+) -> Option<u32> {
+    let stale = if wanted {
+        replaced
+    } else {
+        (!shown.contains_key(&id)).then_some(id)
+    };
+    stale.filter(|stale| on_screen != Some(*stale))
+}
+
 fn response_action_id(
     transport_id: &str,
     action_ids: &FxHashMap<String, SharedString>,
@@ -766,6 +780,42 @@ mod tests {
         let (app_name, hints) = sent(None);
         assert!(app_name.starts_with("gpui_platform_linux"), "{app_name}");
         assert!(hints.is_empty());
+    }
+
+    fn test_post(tag: &'static str, number: u64) -> Post {
+        Post {
+            tag: tag.into(),
+            number,
+            action_ids: FxHashMap::default(),
+            activation_token: None,
+        }
+    }
+
+    #[test]
+    fn unwanted_reply_closes_id_only_when_not_owned_by_shown_notification() {
+        let mut shown = FxHashMap::default();
+        assert_eq!(stale_notification_id(false, None, 5, None, &shown), Some(5));
+
+        shown.insert(5, test_post("call", 2));
+        assert_eq!(stale_notification_id(false, None, 5, None, &shown), None);
+        assert_eq!(stale_notification_id(false, None, 6, None, &shown), Some(6));
+    }
+
+    #[test]
+    fn stale_notification_id_preserves_wanted_replacement_behavior() {
+        let mut shown = FxHashMap::default();
+        shown.insert(8, test_post("chat", 2));
+
+        assert_eq!(
+            stale_notification_id(true, Some(7), 8, Some(8), &shown),
+            Some(7)
+        );
+        assert_eq!(
+            stale_notification_id(true, Some(8), 8, Some(8), &shown),
+            None
+        );
+        assert_eq!(stale_notification_id(true, None, 8, Some(8), &shown), None);
+        assert_eq!(stale_notification_id(false, None, 8, Some(8), &shown), None);
     }
 
     #[test]
