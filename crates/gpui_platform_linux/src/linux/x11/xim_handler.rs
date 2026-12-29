@@ -117,6 +117,13 @@ impl XimHandler {
         Some(input_context_id)
     }
 
+    fn reset_connection(&mut self) {
+        self.connected = false;
+        self.focused_ic = None;
+        self.requested_window = None;
+        self.input_contexts.clear();
+    }
+
     /// Forgets the text that the user is composing in `self.window`.
     pub(super) fn clear_preedit(&mut self) {
         if let Some(input_context_id) = self.input_context(self.window) {
@@ -234,12 +241,12 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
     }
 
     fn handle_close(&mut self, client: &mut C, _input_method_id: u16) -> Result<(), ClientError> {
-        self.input_contexts.clear();
+        self.reset_connection();
         client.disconnect()
     }
 
     fn handle_disconnect(&mut self) {
-        self.input_contexts.clear();
+        self.reset_connection();
     }
 
     fn handle_preedit_start(
@@ -506,5 +513,55 @@ mod tests {
         handler.clear_preedit_for_ic(7);
         handler.apply_preedit_draw(7, 0, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
         assert_preedit_event(&mut handler, 11, "", Some(0..0));
+    }
+
+    type TestXimClient = xim::x11rb::X11rbClient<std::rc::Rc<x11rb::xcb_ffi::XCBConnection>>;
+
+    #[test]
+    fn reset_connection_clears_connection_state_and_allows_reconnect() {
+        let mut handler = handler_for(&[(11, 7), (22, 8)]);
+        handler.connected = true;
+        handler.focused_ic = Some(7);
+        handler.window = 33;
+        handler.client_window = Some(99);
+        assert!(handler.request_input_context());
+        assert_eq!(handler.requested_window, Some(33));
+
+        handler.reset_connection();
+
+        assert_eq!(handler.input_context(11), None);
+        assert_eq!(handler.input_context(22), None);
+        assert!(!handler.connected);
+        assert_eq!(handler.focused_ic, None);
+        assert_eq!(handler.requested_window, None);
+        assert!(!handler.request_input_context());
+        assert_eq!(handler.window, 33);
+        assert_eq!(handler.client_window, Some(99));
+
+        handler.connected = true;
+        assert!(handler.request_input_context());
+        assert_eq!(handler.requested_window, Some(33));
+    }
+
+    #[test]
+    fn disconnect_resets_connection_state() {
+        let mut handler = handler_for(&[(11, 7), (22, 8)]);
+        handler.connected = true;
+        handler.focused_ic = Some(7);
+        handler.window = 33;
+        handler.client_window = Some(99);
+        assert!(handler.request_input_context());
+        assert_eq!(handler.requested_window, Some(33));
+
+        <XimHandler as ClientHandler<TestXimClient>>::handle_disconnect(&mut handler);
+
+        assert_eq!(handler.input_context(11), None);
+        assert_eq!(handler.input_context(22), None);
+        assert!(!handler.connected);
+        assert_eq!(handler.focused_ic, None);
+        assert_eq!(handler.requested_window, None);
+        assert!(!handler.request_input_context());
+        assert_eq!(handler.window, 33);
+        assert_eq!(handler.client_window, Some(99));
     }
 }
