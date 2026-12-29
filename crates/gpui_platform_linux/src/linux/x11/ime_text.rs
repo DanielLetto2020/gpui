@@ -35,13 +35,16 @@ impl ComposedText {
     /// Call this when a composition ends without the input method, because its text stays in the
     /// window or the app has replaced it.
     pub(super) fn keep(&mut self) {
-        self.kept = self.take_shown();
+        if let Some(shown) = self.take_shown() {
+            self.kept = Some(shown);
+        }
     }
 
     /// Ends the composition and returns the text to put in its place.
     pub(super) fn commit(&mut self) -> Option<String> {
-        self.keep();
-        self.kept.clone()
+        let shown = self.take_shown()?;
+        self.kept = Some(shown.clone());
+        Some(shown)
     }
 
     fn take_shown(&mut self) -> Option<String> {
@@ -82,5 +85,42 @@ mod tests {
         show(&mut composed, &["ㄱ", "그", "글", ""]);
         assert!(!is_copy(&mut composed, "글"));
         assert_eq!(composed.commit(), None);
+    }
+
+    #[test]
+    fn repeated_keep_preserves_kept_text_for_late_copy() {
+        let mut composed = ComposedText::default();
+        show(&mut composed, &["ㄱ", "그", "글"]);
+        composed.keep();
+        composed.keep();
+        assert_eq!(composed.commit(), None);
+        assert!(is_copy(&mut composed, "글"));
+    }
+
+    #[test]
+    fn unmark_after_keep_preserves_kept_text_for_late_copy() {
+        let mut composed = ComposedText::default();
+        show(&mut composed, &["ㄱ", "그", "글"]);
+        composed.keep();
+        assert!(!composed.is_copy(&ImeInput::UnmarkText));
+        assert!(is_copy(&mut composed, "글"));
+    }
+
+    #[test]
+    fn commit_after_keep_returns_none_and_preserves_kept_text() {
+        let mut composed = ComposedText::default();
+        show(&mut composed, &["ㄱ", "그", "글"]);
+        composed.keep();
+        assert_eq!(composed.commit(), None);
+        assert!(is_copy(&mut composed, "글"));
+    }
+
+    #[test]
+    fn repeated_commit_returns_none_and_preserves_kept_text() {
+        let mut composed = ComposedText::default();
+        show(&mut composed, &["ㄱ", "그", "글"]);
+        assert_eq!(composed.commit().as_deref(), Some("글"));
+        assert_eq!(composed.commit(), None);
+        assert!(is_copy(&mut composed, "글"));
     }
 }
