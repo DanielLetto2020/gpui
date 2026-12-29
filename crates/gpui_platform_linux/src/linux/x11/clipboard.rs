@@ -1386,10 +1386,9 @@ fn read_representations(
                 return Ok(ReadData::Image(Image::from_bytes(image.clone(), bytes)));
             }
             Some(_) => continue,
-            None if advertised.is_none() || requested_alias => {
+            None => {
                 log::trace!("Conversion to atom {target} responded with unsupported atom {format}");
             }
-            None => return Err(Error::ConversionFailure),
         }
     }
     if let Some(data) = deferred_text {
@@ -2862,6 +2861,104 @@ mod tests {
             Instant::now() + LONG_TIMEOUT_DUR,
             |target, _| {
                 assert_eq!(target, 1);
+                Ok(ClipboardData {
+                    bytes: vec![42],
+                    format: 12,
+                })
+            },
+        );
+        assert!(matches!(result, Err(Error::ContentNotAvailable)));
+    }
+
+    #[test]
+    fn mismatched_image_reply_falls_back_to_remaining_image_format() {
+        let (png, jpeg, utf8) = (1, 2, 100);
+        let mut attempts = Vec::new();
+        let result = read_representations(
+            &[(png, ImageFormat::PNG), (jpeg, ImageFormat::JPEG)],
+            &TextFormats {
+                utf8: &[utf8],
+                fallback: &[],
+            },
+            &[],
+            Some(&[png, jpeg, utf8]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                attempts.push(target);
+                match target {
+                    t if t == utf8 => Err(Error::ContentNotAvailable),
+                    t if t == png => Ok(ClipboardData {
+                        bytes: vec![42],
+                        format: 12,
+                    }),
+                    t if t == jpeg => Ok(ClipboardData {
+                        bytes: vec![99],
+                        format: jpeg,
+                    }),
+                    _ => panic!("unexpected target {target}"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [utf8, png, jpeg]);
+        let ReadData::Image(image) = result else {
+            panic!("expected image");
+        };
+        assert_eq!(image.format, ImageFormat::JPEG);
+        assert_eq!(image.bytes, [99]);
+    }
+
+    #[test]
+    fn mismatched_image_reply_preserves_deferred_text_fallback() {
+        let latin1 = Atom::from(AtomEnum::STRING);
+        let (png, jpeg, utf8) = (1, 2, 100);
+        let mut attempts = Vec::new();
+        let result = read_representations(
+            &[(png, ImageFormat::PNG), (jpeg, ImageFormat::JPEG)],
+            &TextFormats {
+                utf8: &[utf8],
+                fallback: &[],
+            },
+            &[],
+            Some(&[png, jpeg]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                attempts.push(target);
+                match target {
+                    t if t == png => Ok(ClipboardData {
+                        bytes: b"hello".to_vec(),
+                        format: utf8,
+                    }),
+                    t if t == jpeg => Ok(ClipboardData {
+                        bytes: vec![42],
+                        format: 12,
+                    }),
+                    _ => panic!("unexpected target {target}"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [png, jpeg]);
+        let ReadData::Text(data) = result else {
+            panic!("expected text");
+        };
+        assert_eq!(data.into_text(latin1).unwrap(), "hello");
+    }
+
+    #[test]
+    fn only_mismatched_image_reply_returns_content_not_available() {
+        let png = 1;
+        let result = read_representations(
+            &[(png, ImageFormat::PNG)],
+            &TextFormats {
+                utf8: &[],
+                fallback: &[],
+            },
+            &[],
+            Some(&[png]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                assert_eq!(target, png);
                 Ok(ClipboardData {
                     bytes: vec![42],
                     format: 12,
