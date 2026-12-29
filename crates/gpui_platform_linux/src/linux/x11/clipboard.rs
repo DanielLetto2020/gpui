@@ -1347,19 +1347,19 @@ fn read_representations(
         if bytes.is_empty() && (image.is_some() || format == NONE) {
             continue;
         }
+        let is_latin1 = format == Atom::from(AtomEnum::STRING);
+        let is_text = text_formats.contains(&format) || utf8_aliases.contains(&format);
         // Непригодный ответ на новый вариант MIME не должен мешать вставке через STRING.
         let requested_alias = image.is_none() && !text_formats.contains(&target);
-        let is_utf8 = text_formats.utf8.contains(&format) || utf8_aliases.contains(&format);
-        if (is_utf8 || requested_alias && format != Atom::from(AtomEnum::STRING))
-            && std::str::from_utf8(&bytes).is_err()
-        {
+        let is_utf8 = is_text && !is_latin1;
+        if (is_utf8 || requested_alias && !is_latin1) && std::str::from_utf8(&bytes).is_err() {
             if is_utf8 && image.is_none() {
                 // A terminal can copy bytes of another encoding. They don't spoil the rest.
                 damaged_text.get_or_insert(ClipboardData { bytes, format });
             }
             continue;
         }
-        if text_formats.contains(&format) || utf8_aliases.contains(&format) {
+        if is_text {
             let data = ClipboardData { bytes, format };
             if image.is_none() && (images.is_empty() || !data.bytes.is_empty()) {
                 return Ok(ReadData::Text(data));
@@ -2530,23 +2530,24 @@ mod tests {
 
     #[test]
     fn unusable_utf8_targets_fall_back_to_string_in_order() {
+        let latin1 = Atom::from(AtomEnum::STRING);
         let mut attempts = Vec::new();
         let result = read_representations(
             &[],
             &TextFormats {
                 utf8: &[1, 2, 3],
-                fallback: &[4, 5, 6],
+                fallback: &[latin1, 5, 6],
             },
             &[9, 10, 11],
-            Some(&[4, 9, 10, 11, 1]),
+            Some(&[latin1, 9, 10, 11, 1]),
             Instant::now() + LONG_TIMEOUT_DUR,
             |target, _| {
                 attempts.push(target);
                 let (format, byte) = match target {
                     1 | 9 => return Err(Error::ContentNotAvailable),
-                    10 => (10, 0xe9), // Невалидный UTF-8.
-                    11 => (12, 42),   // Неизвестный тип ответа.
-                    4 => (4, 0xe9),   // STRING в Latin-1.
+                    10 => (10, 0xe9),                   // Невалидный UTF-8.
+                    11 => (12, 42),                     // Неизвестный тип ответа.
+                    t if t == latin1 => (latin1, 0xe9), // STRING в Latin-1.
                     _ => panic!("неожиданный формат {target}"),
                 };
                 Ok(ClipboardData {
@@ -2556,11 +2557,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(attempts, [1, 9, 10, 11, 4]);
+        assert_eq!(attempts, [1, 9, 10, 11, latin1]);
         let ReadData::Text(data) = result else {
             panic!("ожидался текст");
         };
-        assert_eq!(data.into_text(4).unwrap(), "é");
+        assert_eq!(data.into_text(latin1).unwrap(), "é");
     }
 
     #[test]
@@ -2680,6 +2681,108 @@ mod tests {
             panic!("expected text");
         };
         assert_eq!(data.bytes, "café".as_bytes());
+    }
+
+    #[test]
+    fn fallback_text_with_invalid_utf8_falls_back_to_string() {
+        let latin1 = Atom::from(AtomEnum::STRING);
+        let (text, text_mime) = (100, 101);
+        for target_text in [text, text_mime] {
+            let mut attempts = Vec::new();
+            let result = read_representations(
+                &[],
+                &TextFormats {
+                    utf8: &[],
+                    fallback: &[target_text, latin1],
+                },
+                &[],
+                Some(&[target_text, latin1]),
+                Instant::now() + LONG_TIMEOUT_DUR,
+                |target, _| {
+                    attempts.push(target);
+                    Ok(ClipboardData {
+                        bytes: b"caf\xe9".to_vec(),
+                        format: target,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(attempts, [target_text, latin1]);
+            let ReadData::Text(data) = result else {
+                panic!("expected text");
+            };
+            assert_eq!(data.format, latin1);
+            assert_eq!(data.into_text(latin1).unwrap(), "café");
+        }
+    }
+
+    #[test]
+    fn utf8_request_returning_invalid_text_atom_falls_back_to_image() {
+        let (utf8, text, latin1, png) = (100, 101, Atom::from(AtomEnum::STRING), 1);
+        for reply_format in [text, 102] {
+            let mut attempts = Vec::new();
+            let result = read_representations(
+                &[(png, ImageFormat::PNG)],
+                &TextFormats {
+                    utf8: &[utf8],
+                    fallback: &[latin1, text, 102],
+                },
+                &[],
+                Some(&[utf8, png]),
+                Instant::now() + LONG_TIMEOUT_DUR,
+                |target, _| {
+                    attempts.push(target);
+                    match target {
+                        t if t == utf8 => Ok(ClipboardData {
+                            bytes: b"caf\xe9".to_vec(),
+                            format: reply_format,
+                        }),
+                        t if t == png => Ok(ClipboardData {
+                            bytes: vec![42],
+                            format: png,
+                        }),
+                        _ => panic!("unexpected target {target}"),
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(attempts, [utf8, png]);
+            let ReadData::Image(image) = result else {
+                panic!("expected image, got text/files for reply_format {reply_format}");
+            };
+            assert_eq!(image.format, ImageFormat::PNG);
+            assert_eq!(image.bytes, [42]);
+        }
+    }
+
+    #[test]
+    fn only_text_offered_with_invalid_utf8_uses_lossy_utf8() {
+        let (text, text_mime, latin1) = (100, 101, Atom::from(AtomEnum::STRING));
+        for target_text in [text, text_mime] {
+            let result = read_representations(
+                &[],
+                &TextFormats {
+                    utf8: &[],
+                    fallback: &[latin1, text, text_mime],
+                },
+                &[],
+                Some(&[target_text]),
+                Instant::now() + LONG_TIMEOUT_DUR,
+                |target, _| {
+                    assert_eq!(target, target_text);
+                    Ok(ClipboardData {
+                        bytes: b"caf\xe9".to_vec(),
+                        format: target,
+                    })
+                },
+            )
+            .unwrap();
+            let ReadData::Text(data) = result else {
+                panic!("expected text");
+            };
+            assert_eq!(data.format, target_text);
+            assert_eq!(data.into_text(latin1).unwrap(), "caf\u{fffd}");
+        }
     }
 
     #[test]
