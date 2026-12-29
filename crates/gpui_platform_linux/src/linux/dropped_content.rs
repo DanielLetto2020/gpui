@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use super::platform::is_utf8_plain_text;
+use super::platform::{is_utf8_plain_text, parse_quoted_string};
 
 const OCTET_STREAM: &str = "application/octet-stream";
 /// The X11 name of a file that a source offers without having it on disk. The name of the file is
@@ -268,20 +268,6 @@ fn is_mime_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&byte))
 }
 
-fn parse_quoted_string(input: &str) -> Option<(&str, &str)> {
-    let mut escaped = false;
-    for (index, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some((&input[..index], &input[index + 1..]));
-        }
-    }
-    None
-}
-
 fn unescape_quoted_string(raw: &str) -> Option<String> {
     let mut unescaped = String::with_capacity(raw.len());
     let mut chars = raw.chars();
@@ -536,6 +522,21 @@ mod tests {
             Some("cat.png".to_owned())
         );
         assert_eq!(
+            offered_file_name("application/octet-stream;name=\"a\tb.png\"", None),
+            Some("a\tb.png".to_owned())
+        );
+        assert_eq!(
+            offered_file_name("application/octet-stream;name=\"a\\\tb.png\"", None),
+            Some("a\tb.png".to_owned())
+        );
+        assert_eq!(
+            offered_file_name(
+                "application/octet-stream;note=\"a\tb\";name=\"cat.png\"",
+                None
+            ),
+            Some("cat.png".to_owned())
+        );
+        assert_eq!(
             offered_file_name("application/octet-stream;charset=binary", Some("a.pdf")),
             Some("a.pdf".to_owned())
         );
@@ -554,6 +555,16 @@ mod tests {
             r#"application/octet-stream;name="a.png";name="b.png""#,
             r#"application/octet-stream;name="a.png";broken"#,
             "application/octet-stream;name=a b.png",
+            "application/octet-stream;name=\"a\x00b.png\"",
+            "application/octet-stream;name=\"a\rb.png\"",
+            "application/octet-stream;name=\"a\nb.png\"",
+            "application/octet-stream;name=\"a\x7fb.png\"",
+            "application/octet-stream;name=\"a\\\x00b.png\"",
+            "application/octet-stream;name=\"a\\\rb.png\"",
+            "application/octet-stream;name=\"a\\\nb.png\"",
+            "application/octet-stream;name=\"a\\\x7fb.png\"",
+            "application/octet-stream;note=\"a\x00b\";name=\"a.png\"",
+            "application/octet-stream;note=\"a\\\nb\";name=\"a.png\"",
         ] {
             assert_eq!(offered_file_name(invalid, None), None, "{invalid}");
             assert_eq!(

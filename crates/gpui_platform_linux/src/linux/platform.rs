@@ -1741,14 +1741,17 @@ fn is_mime_token(value: &str) -> bool {
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
-fn parse_quoted_string(input: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_quoted_string(input: &str) -> Option<(&str, &str)> {
     let mut escaped = false;
-    for (index, ch) in input.char_indices() {
+    for (index, byte) in input.bytes().enumerate() {
+        if (byte < b' ' && byte != b'\t') || byte == 127 {
+            return None;
+        }
         if escaped {
             escaped = false;
-        } else if ch == '\\' {
+        } else if byte == b'\\' {
             escaped = true;
-        } else if ch == '"' {
+        } else if byte == b'"' {
             return Some((&input[..index], &input[index + 1..]));
         }
     }
@@ -3249,6 +3252,8 @@ mod tests {
             "text/plain; note=\"a;b\"; charset=utf-8",
             "text/plain; note=\"a\\\"b;c\"; charset=utf-8",
             "text/plain; note=\"a\\\\\"; charset=utf-8",
+            "text/plain; note=\"a\tb\"; charset=utf-8",
+            "text/plain; note=\"a\\\tb\"; charset=utf-8",
             "text/plain; note=\"\"; charset=utf-8",
             "text/plain; charset=\"utf\\-8\"",
         ] {
@@ -3288,6 +3293,14 @@ mod tests {
             "text/plain; broken; charset=utf-8",
             "text/plain; =utf-8; charset=utf-8",
             "text/plain; charset=utf-8\n",
+            "text/plain; note=\"a\x00b\"; charset=utf-8",
+            "text/plain; note=\"a\rb\"; charset=utf-8",
+            "text/plain; note=\"a\nb\"; charset=utf-8",
+            "text/plain; note=\"a\x7fb\"; charset=utf-8",
+            "text/plain; note=\"a\\\x00b\"; charset=utf-8",
+            "text/plain; note=\"a\\\rb\"; charset=utf-8",
+            "text/plain; note=\"a\\\nb\"; charset=utf-8",
+            "text/plain; note=\"a\\\x7fb\"; charset=utf-8",
         ] {
             assert!(
                 !is_utf8_plain_text(mime_type),
