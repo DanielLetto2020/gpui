@@ -98,6 +98,7 @@ impl PostedNotifications {
             return false;
         }
         posts.shown = Some((post, id));
+        posts.latest = posts.latest.max(post);
         true
     }
 
@@ -866,6 +867,52 @@ mod tests {
         assert!(posted.record(&tag, third, 7));
         assert!(!posted.finish(&tag, first));
         assert!(posted.finish(&tag, third));
+        assert!(posted.by_tag.is_empty());
+    }
+
+    #[test]
+    fn a_late_reply_for_an_earlier_post_after_a_newer_failure_stays_latest() {
+        let mut posted = PostedNotifications::default();
+        let tag = SharedString::from("chat");
+
+        let first = posted.begin(&tag);
+        assert!(posted.record(&tag, first, 7));
+        let second = posted.begin(&tag);
+        let third = posted.begin(&tag);
+
+        // `third` fails while `first` is on screen, rolling `latest` back to `first`.
+        assert!(!posted.finish(&tag, third));
+        assert!(posted.is_latest(&tag, first));
+        assert_eq!(posted.shown_id(&tag), Some(7));
+
+        // A late reply arrives for `second`, which is newer than `first`.
+        assert!(posted.record(&tag, second, 8));
+        assert_eq!(posted.shown_id(&tag), Some(8));
+        assert!(posted.is_latest(&tag, second));
+        assert!(posted.finish(&tag, second));
+        assert!(posted.by_tag.is_empty());
+    }
+
+    #[test]
+    fn a_late_reply_for_an_earlier_post_keeps_a_newer_pending_post_latest() {
+        let mut posted = PostedNotifications::default();
+        let tag = SharedString::from("chat");
+
+        let first = posted.begin(&tag);
+        assert!(posted.record(&tag, first, 7));
+        let second = posted.begin(&tag);
+        let third = posted.begin(&tag);
+        assert!(!posted.finish(&tag, third));
+        let fourth = posted.begin(&tag);
+
+        // A late reply for `second` must not overwrite the newer pending `fourth`.
+        assert!(posted.record(&tag, second, 8));
+        assert_eq!(posted.shown_id(&tag), Some(8));
+        assert!(posted.is_latest(&tag, fourth));
+        assert!(!posted.is_latest(&tag, second));
+        assert!(posted.finish(&tag, second));
+        assert!(posted.by_tag.contains_key(&tag));
+        assert!(!posted.finish(&tag, fourth));
         assert!(posted.by_tag.is_empty());
     }
 
