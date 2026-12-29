@@ -1104,7 +1104,7 @@ impl X11Client {
         // Detectable auto-repeat delivers releases only when a key is released.
         !detectable_auto_repeat
             && release.detail == press.detail
-            && press.time.saturating_sub(release.time) <= 20
+            && press.time.wrapping_sub(release.time) <= 20
     }
 
     fn process_x11_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
@@ -7012,6 +7012,30 @@ mod tests {
                 detail: 38,
                 ..press
             }
+        ));
+        assert!(!X11Client::is_synthetic_repeat_release(
+            false,
+            &release,
+            &xproto::KeyPressEvent { time: 99, ..press }
+        ));
+        assert!(!X11Client::is_synthetic_repeat_release(
+            false,
+            &release,
+            &xproto::KeyPressEvent { time: 0, ..press }
+        ));
+        let wrapped_release = xproto::KeyReleaseEvent {
+            time: u32::MAX - 5,
+            ..release
+        };
+        assert!(X11Client::is_synthetic_repeat_release(
+            false,
+            &wrapped_release,
+            &xproto::KeyPressEvent { time: 14, ..press }
+        ));
+        assert!(!X11Client::is_synthetic_repeat_release(
+            false,
+            &wrapped_release,
+            &xproto::KeyPressEvent { time: 15, ..press }
         ));
     }
 
