@@ -3439,6 +3439,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                             .handle_ime(ImeInput::SetMarkedText(current_key, None));
                                     }
                                     compose.feed(keysym);
+                                    compose_status = compose.status();
+                                    if compose_status == xkb::Status::Composing {
+                                        keystroke.key_char = None;
+                                    }
                                     state = client.borrow_mut();
                                 }
                                 _ => {}
@@ -8182,6 +8186,170 @@ mod tests {
         assert_eq!(state.pre_edit_text, None);
         let compose = state.compose_state.as_ref().expect("compose state");
         assert_eq!(compose.utf8().as_deref(), Some("é"));
+    }
+
+    #[test]
+    fn cancelling_a_compose_sequence_into_another_keeps_repeat_and_clears_key_char() {
+        const APOSTROPHE: u32 = 21;
+        const E: u32 = 26;
+        const DEAD_ACUTE: u32 = 48;
+        const DEAD_GRAVE: u32 = 49;
+        const X: u32 = 53;
+        const KEYMAP: &str = r#"xkb_keymap {
+            xkb_keycodes "gpui" {
+                <AE12> = 21; <AD03> = 26; <AC11> = 48; <TLDE> = 49; <AB02> = 53;
+            };
+            xkb_types "gpui" {
+                type "ONE_LEVEL" { modifiers = None; };
+            };
+            xkb_compat "gpui" { };
+            xkb_symbols "gpui" {
+                key <AE12> { [ apostrophe ], repeat = yes };
+                key <AD03> { [ e ], repeat = yes };
+                key <AC11> { [ dead_acute ], repeat = yes };
+                key <TLDE> { [ dead_grave ], repeat = yes };
+                key <AB02> { [ x ], repeat = yes };
+            };
+        };"#;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let keys = keys.clone();
+            move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    keys.borrow_mut().push((
+                        event.keystroke.key,
+                        event.keystroke.key_char,
+                        event.is_held,
+                    ));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let keyboard = client.enable_keyboard();
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(KEYMAP.as_bytes()),
+                size: KEYMAP.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        let context = new_xkb_context().expect("xkb context");
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            "<dead_acute> <e> : \"é\" eacute\n\
+             <dead_grave> <e> : \"è\" egrave\n\
+             <apostrophe> <e> : \"é\" eacute\n",
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("compose table");
+        client.wayland.0.borrow_mut().compose_state = Some(xkb::compose::State::new(
+            &table,
+            xkb::compose::STATE_NO_FLAGS,
+        ));
+        let send_key = |keycode, state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key: keycode - MIN_KEYCODE,
+                    state: WEnum::Value(state),
+                },
+            );
+        };
+
+        use wl_keyboard::KeyState::{Pressed, Released, Repeated};
+
+        send_key(DEAD_ACUTE, Pressed);
+        assert_eq!(client.state().pre_edit_text.as_deref(), Some("´"));
+        send_key(DEAD_ACUTE, Released);
+        keys.borrow_mut().clear();
+
+        send_key(DEAD_GRAVE, Pressed);
+        assert_eq!(client.state().pre_edit_text.as_deref(), Some("`"));
+        {
+            let state = client.state();
+            let (composed_code, composed_keystroke) = state
+                .repeat
+                .composed
+                .as_ref()
+                .expect("repeat.composed for dead_grave");
+            assert_eq!(*composed_code, Keycode::from(DEAD_GRAVE));
+            assert_eq!(composed_keystroke.key_char, None);
+        }
+        send_key(DEAD_GRAVE, Repeated);
+        assert_eq!(
+            keys.take(),
+            [("`".to_owned(), None, false), ("`".to_owned(), None, true),]
+        );
+        send_key(DEAD_GRAVE, Released);
+        send_key(E, Pressed);
+        assert_eq!(keys.take(), [("è".to_owned(), Some("è".to_owned()), false)]);
+        send_key(E, Released);
+
+        send_key(DEAD_ACUTE, Pressed);
+        send_key(DEAD_ACUTE, Released);
+        keys.borrow_mut().clear();
+
+        send_key(APOSTROPHE, Pressed);
+        {
+            let state = client.state();
+            assert_eq!(
+                state
+                    .compose_state
+                    .as_ref()
+                    .expect("compose state")
+                    .status(),
+                xkb::Status::Composing
+            );
+            let (composed_code, composed_keystroke) = state
+                .repeat
+                .composed
+                .as_ref()
+                .expect("repeat.composed for apostrophe");
+            assert_eq!(*composed_code, Keycode::from(APOSTROPHE));
+            assert_eq!(composed_keystroke.key_char, None);
+        }
+        send_key(APOSTROPHE, Repeated);
+        assert_eq!(
+            keys.take(),
+            [("'".to_owned(), None, false), ("'".to_owned(), None, true),]
+        );
+        send_key(APOSTROPHE, Released);
+        send_key(E, Pressed);
+        assert_eq!(keys.take(), [("é".to_owned(), Some("é".to_owned()), false)]);
+        send_key(E, Released);
+
+        send_key(DEAD_ACUTE, Pressed);
+        send_key(DEAD_ACUTE, Released);
+        keys.borrow_mut().clear();
+
+        send_key(X, Pressed);
+        assert_eq!(client.state().pre_edit_text, None);
+        assert!(client.state().repeat.composed.is_none());
+        send_key(X, Repeated);
+        assert_eq!(
+            keys.take(),
+            [
+                ("x".to_owned(), Some("x".to_owned()), false),
+                ("x".to_owned(), Some("x".to_owned()), true),
+            ]
+        );
+        send_key(X, Released);
     }
 
     // An app can move the focus or replace the text with a shortcut. That doesn't end the sequence.
