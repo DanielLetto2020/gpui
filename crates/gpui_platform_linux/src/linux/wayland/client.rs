@@ -3595,39 +3595,13 @@ fn keymap_from_fd(context: &xkb::Context, fd: OwnedFd, size: usize) -> anyhow::R
     Ok(unsafe { xkb::Keymap::from_raw_ptr(keymap) })
 }
 
-/// GNOME ends the composition of a window that loses the focus, and sends its text after the
-/// keyboard has left the window and before the text input does. Returns whether the event was
-/// about such a composition.
-fn finish_composition_without_keyboard(
-    client: &RefCell<WaylandClientState>,
-    event: &zwp_text_input_v3::Event,
-) -> bool {
-    let mut state = client.borrow_mut();
-    match event {
-        zwp_text_input_v3::Event::Enter { surface } => state.ime_surface = Some(surface.id()),
-        zwp_text_input_v3::Event::Leave { .. } => state.ime_surface = None,
-        _ => {}
-    }
-    let Some(surface) = state.ime_surface.clone() else {
-        return false;
-    };
-    let keyboard_window = state.keyboard_focused_window.as_ref();
-    if keyboard_window.is_some_and(|window| window.surface().id() == surface) {
-        return false;
-    }
-    match event {
-        zwp_text_input_v3::Event::CommitString { text } => {
-            let window = get_window(&mut state, &surface);
-            drop(state);
-            if let (Some(window), Some(text)) = (window, text) {
-                window.handle_ime(ImeInput::InsertText(text.clone()));
-            }
-            true
-        }
-        zwp_text_input_v3::Event::PreeditString { .. }
-        | zwp_text_input_v3::Event::DeleteSurroundingText { .. } => true,
-        _ => false,
-    }
+fn unfocused_ime_surface(state: &WaylandClientState) -> Option<ObjectId> {
+    let surface = state.ime_surface.as_ref()?;
+    let keyboard_focused = state
+        .keyboard_focused_window
+        .as_ref()
+        .is_some_and(|window| window.surface().id() == *surface);
+    (!keyboard_focused).then(|| surface.clone())
 }
 
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
@@ -3640,13 +3614,12 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
-        if finish_composition_without_keyboard(&client, &event) {
-            return;
-        }
         let mut state = client.borrow_mut();
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
-                let window = state.keyboard_focused_window.clone();
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.ime_surface = Some(surface.id());
+                state.ime_pending = PendingIme::default();
+                let window = get_window(&mut state, &surface.id());
                 drop(state);
                 if window.is_none_or(|window| window.accepts_ime()) {
                     this.enable_ime();
@@ -3654,11 +3627,22 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     client.borrow_mut().ime_enabled = Some(false);
                 }
             }
-            zwp_text_input_v3::Event::Leave { .. } => {
+            zwp_text_input_v3::Event::Leave { surface } => {
+                if state
+                    .ime_surface
+                    .as_ref()
+                    .is_some_and(|current| *current != surface.id())
+                {
+                    return;
+                }
+                state.ime_surface = None;
                 // The input method can leave alone, for example when it exits. It took the
                 // composition with it, and the client has to remove the preedit.
                 let composing = state.composing;
-                let window = state.keyboard_focused_window.clone();
+                let window = state
+                    .keyboard_focused_window
+                    .clone()
+                    .filter(|window| window.surface().id() == surface.id());
                 drop(state);
                 this.disable_ime();
                 if let Some(window) = window.filter(|_| composing) {
@@ -3689,6 +3673,15 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 let pending = mem::take(&mut state.ime_pending);
                 if state.ime_enabled != Some(true) || is_stale_ime_event(serial, state.ime_session)
                 {
+                    return;
+                }
+                if let Some(surface) = unfocused_ime_surface(&state) {
+                    state.composing = false;
+                    let window = get_window(&mut state, &surface);
+                    drop(state);
+                    if let (Some(window), Some(commit)) = (window, pending.commit) {
+                        window.handle_ime(ImeInput::InsertText(commit));
+                    }
                     return;
                 }
                 let composing = pending
@@ -9679,6 +9672,226 @@ mod tests {
             assert_eq!(field.0.borrow().text, expected_text, "{committed:?}");
             assert_eq!(field.0.borrow().marked, None, "{committed:?}");
         }
+    }
+
+    #[gpui::test]
+    fn composition_without_keyboard_waits_for_done(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let (window, field, text_input) = text_field(&client, cx);
+        let keyboard = client.state().wl_keyboard.clone().expect("keyboard");
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::Enter {
+                surface: window.0.surface(),
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 2,
+                surface: window.0.surface(),
+            },
+        );
+
+        let serial = client.state().ime_session;
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("first".to_owned()),
+            },
+        );
+        assert_eq!(field.0.borrow().text, "");
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("second".to_owned()),
+            },
+        );
+        assert_eq!(field.0.borrow().text, "");
+        client.send(&text_input, zwp_text_input_v3::Event::Done { serial });
+        assert_eq!(field.0.borrow().text, "second");
+
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("cancelled".to_owned()),
+            },
+        );
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString { text: None },
+        );
+        client.send(&text_input, zwp_text_input_v3::Event::Done { serial });
+        assert_eq!(field.0.borrow().text, "second");
+
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("uncommitted".to_owned()),
+            },
+        );
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::Leave {
+                surface: window.0.surface(),
+            },
+        );
+        assert_eq!(field.0.borrow().text, "second");
+    }
+
+    #[gpui::test]
+    fn composition_without_keyboard_respects_session_and_enabled_state(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let (window, field, text_input) = text_field(&client, cx);
+        let keyboard = client.state().wl_keyboard.clone().expect("keyboard");
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::Enter {
+                surface: window.0.surface(),
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 2,
+                surface: window.0.surface(),
+            },
+        );
+
+        client.wayland.0.borrow_mut().ime_session = 5;
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("stale".to_owned()),
+            },
+        );
+        client.send(&text_input, zwp_text_input_v3::Event::Done { serial: 4 });
+        assert_eq!(field.0.borrow().text, "");
+
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("valid".to_owned()),
+            },
+        );
+        client.send(&text_input, zwp_text_input_v3::Event::Done { serial: 5 });
+        assert_eq!(field.0.borrow().text, "valid");
+
+        client.wayland.0.borrow_mut().ime_enabled = Some(false);
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("disabled".to_owned()),
+            },
+        );
+        client.send(&text_input, zwp_text_input_v3::Event::Done { serial: 5 });
+        assert_eq!(field.0.borrow().text, "valid");
+    }
+
+    #[gpui::test]
+    fn composition_without_keyboard_does_not_clear_newly_focused_window(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let (first, first_field, text_input) = text_field(&client, cx);
+        let keyboard = client.state().wl_keyboard.clone().expect("keyboard");
+        let mut second = client.open_window();
+        let second_field = TextField::default();
+        second_field.0.borrow_mut().text = "keep".to_owned();
+        second_field.0.borrow_mut().selected = 4..4;
+        second_field.0.borrow_mut().marked = Some(0..4);
+        second.set_input_handler(input_handler(&second_field, cx));
+
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::Enter {
+                surface: first.0.surface(),
+            },
+        );
+        send_preedit(&client, &text_input);
+        assert!(client.state().composing);
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 2,
+                surface: first.0.surface(),
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 3,
+                surface: second.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+
+        let serial = client.state().ime_session;
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("done".to_owned()),
+            },
+        );
+        assert_eq!(first_field.0.borrow().text, "");
+        client.send(&text_input, zwp_text_input_v3::Event::Done { serial });
+        assert_eq!(first_field.0.borrow().text, "done");
+        assert_eq!(second_field.0.borrow().text, "keep");
+        assert_eq!(second_field.0.borrow().marked, Some(0..4));
+
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::Leave {
+                surface: first.0.surface(),
+            },
+        );
+        assert_eq!(second_field.0.borrow().text, "keep");
+        assert_eq!(second_field.0.borrow().marked, Some(0..4));
+    }
+
+    #[gpui::test]
+    fn events_between_text_input_enter_and_keyboard_enter_wait_for_done(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let mut window = client.open_window();
+        let field = TextField::default();
+        window.set_input_handler(input_handler(&field, cx));
+        let keyboard = client.enable_keyboard();
+        let backend = client.connection().backend().downgrade();
+        let text_input = zwp_text_input_v3::ZwpTextInputV3::inert(backend);
+
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::Enter {
+                surface: window.0.surface(),
+            },
+        );
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::PreeditString {
+                text: Some("pre".to_owned()),
+                cursor_begin: 3,
+                cursor_end: 3,
+            },
+        );
+        client.send(
+            &text_input,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("ok".to_owned()),
+            },
+        );
+        assert_eq!(field.0.borrow().text, "");
+        assert_eq!(field.0.borrow().marked, None);
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        let serial = client.state().ime_session;
+        client.send(&text_input, zwp_text_input_v3::Event::Done { serial });
+        assert_eq!(field.0.borrow().text, "okpre");
+        assert_eq!(field.0.borrow().marked, Some(2..5));
     }
 
     #[derive(Default)]
