@@ -233,9 +233,9 @@ impl<T: ReceiveData> DataOffer<T> {
                 _ => true,
             })
             .or_else(|| {
-                damaged_text
-                    .filter(|_| !self.stalled.get())
-                    .map(ClipboardItem::from)
+                let damaged_text = damaged_text.filter(|_| !self.stalled.get())?;
+                self.read_encoded_text(connection)
+                    .or_else(|| (!self.stalled.get()).then(|| ClipboardItem::from(damaged_text)))
             })
     }
 }
@@ -1041,6 +1041,160 @@ mod tests {
         assert_eq!(
             types[MAX_OFFERED_TYPES - 1],
             format!("x/{}", MAX_OFFERED_TYPES - 1)
+        );
+    }
+
+    #[test]
+    fn damaged_utf8_falls_back_to_encoded_text_before_replacement() {
+        struct Source {
+            payloads: &'static [(&'static str, &'static [u8])],
+            stall_mime: Option<&'static str>,
+            held: std::cell::RefCell<Vec<File>>,
+        }
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                let mut file = File::from(fd.try_clone_to_owned().unwrap());
+                if let Some((_, bytes)) = self
+                    .payloads
+                    .iter()
+                    .find(|(offered, _)| *offered == mime_type)
+                {
+                    file.write_all(bytes).unwrap();
+                }
+                if self.stall_mime == Some(mime_type.as_str()) {
+                    self.held.borrow_mut().push(file);
+                }
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let preferences = ClipboardImagePreferences::new(&[]);
+        let text = |value: &str| Some(ClipboardItem::new_string(value.into()));
+        let image: ClipboardItem = Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into();
+
+        let mut latin1_offer = DataOffer::new(Source {
+            payloads: &[
+                ("text/plain", b"caf\xe9"),
+                ("text/plain;charset=iso-8859-1", b"caf\xe9"),
+            ],
+            stall_mime: None,
+            held: Default::default(),
+        });
+        latin1_offer.add_mime_type("text/plain".into());
+        latin1_offer.add_mime_type("text/plain;charset=iso-8859-1".into());
+        assert_eq!(
+            latin1_offer.read_text_or_image(&connection, &preferences),
+            text("café")
+        );
+
+        let mut utf16_offer = DataOffer::new(Source {
+            payloads: &[
+                ("text/plain", b"caf\xe9"),
+                (
+                    "text/plain;charset=utf-16le",
+                    &[b'c', 0, b'a', 0, b'f', 0, 0xe9, 0],
+                ),
+            ],
+            stall_mime: None,
+            held: Default::default(),
+        });
+        utf16_offer.add_mime_type("text/plain".into());
+        utf16_offer.add_mime_type("text/plain;charset=utf-16le".into());
+        assert_eq!(
+            utf16_offer.read_text_or_image(&connection, &preferences),
+            text("café")
+        );
+
+        let mut damaged_only = DataOffer::new(Source {
+            payloads: &[("text/plain", b"na\xefve")],
+            stall_mime: None,
+            held: Default::default(),
+        });
+        damaged_only.add_mime_type("text/plain".into());
+        assert_eq!(
+            damaged_only.read_text_or_image(&connection, &preferences),
+            text("na\u{fffd}ve")
+        );
+
+        let mut bad_encoded = DataOffer::new(Source {
+            payloads: &[
+                ("text/plain", b"na\xefve"),
+                ("text/plain;charset=utf-16le", &[0]),
+            ],
+            stall_mime: None,
+            held: Default::default(),
+        });
+        bad_encoded.add_mime_type("text/plain".into());
+        bad_encoded.add_mime_type("text/plain;charset=utf-16le".into());
+        assert_eq!(
+            bad_encoded.read_text_or_image(&connection, &preferences),
+            text("na\u{fffd}ve")
+        );
+
+        let mut image_offer = DataOffer::new(Source {
+            payloads: &[
+                ("text/plain", b"caf\xe9"),
+                ("text/plain;charset=iso-8859-1", b"caf\xe9"),
+                ("image/png", b"png"),
+            ],
+            stall_mime: None,
+            held: Default::default(),
+        });
+        image_offer.add_mime_type("text/plain".into());
+        image_offer.add_mime_type("text/plain;charset=iso-8859-1".into());
+        image_offer.add_mime_type("image/png".into());
+        assert_eq!(
+            image_offer.read_text_or_image(&connection, &preferences),
+            Some(image)
+        );
+
+        let mut valid_replacement = DataOffer::new(Source {
+            payloads: &[
+                ("text/plain", b"a\xef\xbf\xbdb"),
+                ("text/plain;charset=iso-8859-1", b"other"),
+            ],
+            stall_mime: None,
+            held: Default::default(),
+        });
+        valid_replacement.add_mime_type("text/plain".into());
+        valid_replacement.add_mime_type("text/plain;charset=iso-8859-1".into());
+        assert_eq!(
+            valid_replacement.read_text_or_image(&connection, &preferences),
+            text("a\u{fffd}b")
+        );
+
+        let mut stalled_encoded = DataOffer::new(Source {
+            payloads: &[
+                ("text/plain", b"caf\xe9"),
+                ("text/plain;charset=iso-8859-1", b"caf\xe9"),
+            ],
+            stall_mime: Some("text/plain;charset=iso-8859-1"),
+            held: Default::default(),
+        });
+        stalled_encoded.add_mime_type("text/plain".into());
+        stalled_encoded.add_mime_type("text/plain;charset=iso-8859-1".into());
+        assert_eq!(
+            stalled_encoded.read_text_or_image(&connection, &preferences),
+            None
+        );
+
+        let mut stalled_image = DataOffer::new(Source {
+            payloads: &[
+                ("text/plain", b"caf\xe9"),
+                ("text/plain;charset=iso-8859-1", b"caf\xe9"),
+                ("image/png", b"png"),
+            ],
+            stall_mime: Some("image/png"),
+            held: Default::default(),
+        });
+        stalled_image.add_mime_type("text/plain".into());
+        stalled_image.add_mime_type("text/plain;charset=iso-8859-1".into());
+        stalled_image.add_mime_type("image/png".into());
+        assert_eq!(
+            stalled_image.read_text_or_image(&connection, &preferences),
+            None
         );
     }
 }
