@@ -3709,7 +3709,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     }
                     // IBus can intercept ASCII shortcuts. Keep composed text like `か` or `相`
                     // out of key dispatch so bindings don't consume it.
-                    (None, Some(commit)) if commit.len() == 1 && !was_composing => {
+                    (None, Some(commit))
+                        if commit.len() == 1
+                            && !commit.as_bytes()[0].is_ascii_control()
+                            && !was_composing =>
+                    {
                         // Name the key as bindings do, like `space` and `shift-g`.
                         let modifiers = Modifiers {
                             shift: !caps_lock && commit.chars().all(|c| c.is_ascii_uppercase()),
@@ -9472,6 +9476,41 @@ mod tests {
 
         assert_eq!(field.0.borrow().text, "a");
         assert_eq!(field.0.borrow().marked, None);
+    }
+
+    #[gpui::test]
+    fn control_characters_an_input_method_commits_go_through_ime(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let (window, field, text_input) = text_field(&client, cx);
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let keys = keys.clone();
+            move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    keys.borrow_mut().push(event.keystroke);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let mut expected_text = String::new();
+        for committed in ["\n", "\r", "\t", "\x7f"] {
+            client.send(
+                &text_input,
+                zwp_text_input_v3::Event::CommitString {
+                    text: Some(committed.to_owned()),
+                },
+            );
+            client.send(&text_input, zwp_text_input_v3::Event::Done { serial: 0 });
+
+            expected_text.push_str(committed);
+            assert!(
+                keys.take().is_empty(),
+                "unexpected KeyDown for {committed:?}"
+            );
+            assert_eq!(field.0.borrow().text, expected_text, "{committed:?}");
+            assert_eq!(field.0.borrow().marked, None, "{committed:?}");
+        }
     }
 
     #[derive(Default)]
